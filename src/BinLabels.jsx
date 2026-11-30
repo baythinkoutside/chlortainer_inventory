@@ -96,6 +96,22 @@ function savePrefs(p) {
   try { localStorage.setItem(PREF_KEY, JSON.stringify(p)); } catch { /* ignore */ }
 }
 
+// Bin label "Changed since" filter (parts.label_changed_at is set by a database trigger).
+const CHANGED_OPTS = [["", "Changed: any time (all parts)"], ["last", "Changed since last bin label print"],
+  ["7", "Changed in the last 7 days"], ["30", "Changed in the last 30 days"], ["date", "Changed since date…"]];
+function daysAgoISO(n) {
+  const d = new Date(); d.setDate(d.getDate() - n);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function changedCutoff(mode, since, lastPrint) {
+  const at = (s) => { const d = new Date(s); return isNaN(d) ? null : d; };
+  if (mode === "last") return lastPrint ? at(lastPrint) : null;
+  if (mode === "7" || mode === "30") return at(`${daysAgoISO(+mode)}T00:00:00`);
+  if (mode === "date") return since ? at(`${since}T00:00:00`) : null;
+  return null;
+}
+const fmtDay = (t) => { const d = new Date(t); return isNaN(d) ? "" : d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }); };
+
 const esc = (s) => String(s ?? "")
   .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
   .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -401,12 +417,19 @@ export default function BinLabelsTab({ parts, allParts = parts, labelQueue = [],
   const [order, setOrder] = useState(prefs.order || "loc");   // "loc" = bin layout order, "id" = part number
   const [zone, setZone] = useState("");
   const [sel, setSel] = useState(() => new Set());
+  // "Changed since" filter: parts whose bin-label content (location, description, photo, UOM,
+  // min, old #) changed — stamped by the database in parts.label_changed_at.
+  const [changed, setChanged] = useState(CHANGED_OPTS.some(([k]) => k === prefs.changed) ? prefs.changed : "");
+  const [since, setSince] = useState(prefs.since || daysAgoISO(7));
+  const [lastPrint, setLastPrint] = useState(prefs.lastBinPrint || "");
+  const cutoff = changedCutoff(changed, since, lastPrint);
 
   const size = LABEL_SIZES[sizeKey];
   const sorted = useMemo(() => [...parts].sort(order === "loc" ? byLoc : (a, b) => a.id.localeCompare(b.id, undefined, { numeric: true })), [parts, order]);
   const zoneCount = useMemo(() => { const c = {}; parts.forEach((p) => { const z = zoneOf(p.location); c[z] = (c[z] || 0) + 1; }); return c; }, [parts]);
   const cats = useMemo(() => [...new Set(parts.map((p) => p.category).filter(Boolean))].sort(), [parts]);
   const shown = sorted.filter((p) =>
+    (!cutoff || (p.label_changed_at && new Date(p.label_changed_at) >= cutoff)) &&
     (!zone || zoneOf(p.location) === zone) &&
     (!cat || p.category === cat) &&
     (!q || `${p.id} ${p.new_part_no || ""} ${p.legacy_part_no || ""} ${p.description}`.toLowerCase().includes(q.toLowerCase())));
@@ -425,7 +448,9 @@ export default function BinLabelsTab({ parts, allParts = parts, labelQueue = [],
   const go = (auto) => {
     const c = cleanCal(cal, defCal(size));
     if (size.adjustable) setCal(c);
-    savePrefs({ kind, sizeKey: binKey, itemKey, showPhoto, showMin, showLoc, order, cals: { ...cleanCals(), ...(size.adjustable ? { [sizeKey]: c } : {}) } });
+    const printedAt = auto && kind === "bin" ? new Date().toISOString() : lastPrint;
+    if (printedAt !== lastPrint) setLastPrint(printedAt);
+    savePrefs({ kind, sizeKey: binKey, itemKey, showPhoto, showMin, showLoc, order, changed, since, lastBinPrint: printedAt, cals: { ...cleanCals(), ...(size.adjustable ? { [sizeKey]: c } : {}) } });
     printBinLabels(list, sizeKey, { showPhoto, showMin, showLoc, skip, cal: c }, auto);
   };
 
@@ -435,7 +460,7 @@ export default function BinLabelsTab({ parts, allParts = parts, labelQueue = [],
     <div>
       <SectionTitle>Print Labels</SectionTitle>
       {actions && <PrintQueue queue={labelQueue} allParts={allParts} actions={actions} itemKey={itemKey}
-        setItemKey={(k) => { setItemKey(k); savePrefs({ kind, sizeKey: binKey, itemKey: k, showPhoto, showMin, showLoc, order, cals: cleanCals() }); }} ui={ui} />}
+        setItemKey={(k) => { setItemKey(k); savePrefs({ kind, sizeKey: binKey, itemKey: k, showPhoto, showMin, showLoc, order, changed, since, lastBinPrint: lastPrint, cals: cleanCals() }); }} ui={ui} />}
       <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
         {[["bin", "🗄️ Bin labels", "For shelves and bins"], ["item", "🏷️ Item labels", "Small SKU labels for the parts themselves"]].map(([k, l, d]) =>
           <button key={k} onClick={() => setKind(k)} style={{ flex: 1, textAlign: "left", padding: "10px 14px", borderRadius: 8, cursor: "pointer", minHeight: 52,
@@ -489,6 +514,11 @@ export default function BinLabelsTab({ parts, allParts = parts, labelQueue = [],
           <option value="loc">Order: bin layout (rack, shelf, bin)</option>
           <option value="id">Order: part number</option>
         </Sel>
+        <Sel value={changed} onChange={(e) => setChanged(e.target.value)}>
+          {CHANGED_OPTS.map(([k, l]) => <option key={k} value={k} disabled={k === "last" && !lastPrint}>
+            {k === "last" ? `${l}${lastPrint ? ` (${fmtDay(lastPrint)})` : " — none yet"}` : l}</option>)}
+        </Sel>
+        {changed === "date" && <Input type="date" value={since} max={daysAgoISO(0)} onChange={(e) => setSince(e.target.value)} style={{ width: 160 }} />}
         <div style={{ flex: "1 1 220px" }}><Input placeholder="Search part # or description…" value={q} onChange={(e) => setQ(e.target.value)} style={{ width: "100%" }} /></div>
         {cats.length > 0 && <Sel value={cat} onChange={(e) => setCat(e.target.value)}>
           <option value="">All categories</option>
@@ -508,10 +538,11 @@ export default function BinLabelsTab({ parts, allParts = parts, labelQueue = [],
             <span style={{ fontFamily: "monospace", fontWeight: 700, color: C.navy, fontSize: 12, minWidth: 92 }}>{p.location || "—"}</span>
             <span style={{ fontFamily: "monospace", fontWeight: 700, color: C.amber, fontSize: 12, minWidth: 74 }}>{p.id}</span>
             <span style={{ fontSize: 13, color: C.textDark, flex: 1 }}>{p.description}</span>
+            {cutoff && p.label_changed_at && <span title="Bin label content last changed" style={{ fontSize: 11, fontWeight: 700, color: C.amber, whiteSpace: "nowrap" }}>Changed {fmtDay(p.label_changed_at)}</span>}
             <span style={{ fontSize: 11, color: C.textLight }}>{kind === "item" ? `${p.stock ?? 0} ${p.uom || "EA"} on hand` : `${p.uom}${+p.minStock > 0 ? ` · Min ${p.minStock}` : ""}`}</span>
           </label>
         ))}
-        {!shown.length && <div style={{ padding: 32, textAlign: "center", color: C.textLight }}>No parts match.</div>}
+        {!shown.length && <div style={{ padding: 32, textAlign: "center", color: C.textLight }}>{cutoff ? `No bin label changes since ${fmtDay(cutoff)}.` : "No parts match."}</div>}
       </div>
     </div>
   );
