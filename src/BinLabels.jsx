@@ -39,6 +39,20 @@ export const LABEL_SIZES = {
     perPage: 10, cols: 2, top: 0.5, left: 0.15625, colGap: 0.1875,
     adjustable: true, defaultCal: { scale: 108.7, dx: 0, dy: -0.15 },
   },
+  // Avery print-to-the-edge 3" × 1½" rectangles (rounded corners), 12 per sheet: 2 columns × 6 rows.
+  // Margins 0.6875" top/bottom and 0.78125" left/right → 0.9375" between columns, 0.125" between rows.
+  // The full label (photo, part #, description, QR + barcode) is scaled down; the description is cut to 2 lines.
+  "avery3x15": {
+    name: 'Letter sheet, 3" × 1½", 12 per sheet — Avery print-to-the-edge rectangle (photo, QR, barcode)',
+    w: 3, h: 1.5, mode: "sheet", full: true, k: 0.85, descLines: 2,
+    perPage: 12, cols: 2, top: 0.6875, left: 0.78125, colGap: 0.9375, rowGap: 0.125,
+  },
+  "avery3x15adj": {
+    name: 'Letter sheet, 3" × 1½", 12 per sheet — Avery print-to-the-edge rectangle — ADJUSTED for printer scaling',
+    w: 3, h: 1.5, mode: "sheet", full: true, k: 0.85, descLines: 2,
+    perPage: 12, cols: 2, top: 0.6875, left: 0.78125, colGap: 0.9375, rowGap: 0.125,
+    adjustable: true, defaultCal: { scale: 108.7, dx: 0, dy: -0.15 },
+  },
   // ── Item (SKU) labels: stuck on the part or its bag ──
   "item1x05": {
     name: '1" × 0.5" thermal roll — part #, description, barcode (TGO item label)',
@@ -177,7 +191,7 @@ function pageDoc(labels, size, skipN, title, labelCss, autoPrint) {
     })() : "";
     const [open, close] = size.adjustable ? [`<div class="inner">${ruler}`, "</div>"] : ["", ""];
     body = pages.map((pg) => `<div class="sheet">${open}${pg.map((c, j) => c === null ? "" :
-      `<div class="cell" style="left:${(size.left + (j % size.cols) * (W + size.colGap)).toFixed(4)}in;top:${(size.top + Math.floor(j / size.cols) * H).toFixed(4)}in">${c}</div>`).join("")}${close}</div>`).join("");
+      `<div class="cell" style="left:${(size.left + (j % size.cols) * (W + size.colGap)).toFixed(4)}in;top:${(size.top + Math.floor(j / size.cols) * (H + (size.rowGap || 0))).toFixed(4)}in">${c}</div>`).join("")}${close}</div>`).join("");
     pageCss = `@page{size:letter;margin:0}
       html,body{width:8.5in}
       .sheet{position:relative;width:8.5in;height:10.99in;overflow:hidden;page-break-after:always;break-after:page}
@@ -217,7 +231,7 @@ ${autoPrint ? 'window.addEventListener("load",function(){setTimeout(function(){w
 function buildDoc(list, size, opts, autoPrint) {
   const W = size.w;
   // Scale typography with label width (3" label = 1.0)
-  const k = size.full ? W / 3 : 1;
+  const k = size.k ?? (size.full ? W / 3 : 1);
   const f = Math.min(k, 1.1); // font scale, capped so 4" labels don't overflow
   const labels = list.map((p) => labelHtml(p, size, opts));
   const title = `${kindOf(size) === "item" ? "Item" : "Bin"} Labels (${list.length})`;
@@ -229,9 +243,9 @@ function buildDoc(list, size, opts, autoPrint) {
 .full .photo img{max-width:100%;max-height:100%;object-fit:contain;${size.mode === "roll" ? "filter:grayscale(1) contrast(1.15)" : ""}}
 .full .txt{flex:1;min-width:0;min-height:0;overflow:hidden;display:flex;flex-direction:column;gap:${0.03 * k}in}
 .full .pid{font-family:"Courier New",monospace;font-weight:900;font-size:${14 * f}pt;letter-spacing:.3px;line-height:1}
-.full .desc{flex:0 1 auto;min-height:0;font-weight:700;font-size:${9 * f}pt;line-height:1.15;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.full .desc{flex:0 1 auto;min-height:0;font-weight:700;font-size:${9 * f}pt;line-height:1.15;display:-webkit-box;-webkit-line-clamp:${size.descLines || 3};-webkit-box-orient:vertical;overflow:hidden}
 .full .meta{flex-shrink:0;font-size:${7.5 * f}pt;margin-top:auto}
-.full .loc{color:#C8102E;font-size:${9.5 * f}pt}
+.full .loc{color:#C8102E;font-size:${9.5 * f}pt;white-space:nowrap}
 .full .bot{flex:1;display:flex;align-items:center;gap:${0.08 * k}in;min-height:0;padding-top:${0.05 * k}in;border-top:1.5px solid #000;margin-top:${0.05 * k}in}
 .full .qr{flex:0 0 auto;height:100%;aspect-ratio:1}
 .full .qr svg{width:100%;height:100%;display:block}
