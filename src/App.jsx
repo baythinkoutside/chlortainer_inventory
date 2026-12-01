@@ -4515,6 +4515,7 @@ function MainApp({ user, onSignOut }) {
   const replen=useReplenishmentForecast({parts,procurement,controlLines,packingSlipTypes,purchaseOrders,poLines,kitLines,orderLines,maintLines,orders});
   const alerts=replen.toOrderNow;   // parts to order now: same count as Replenishment's Late + Order soon
   const [isAdmin,setIsAdmin]=useState(user?.app_metadata?.role==="admin");
+  useActivityHeartbeat(tab,()=>signOutDeactivated(onSignOut));   // Users tab "Online now" + sign out if deactivated
   useEffect(()=>{ if(tab==="users"&&!isAdmin) setTabRaw("scan"); },[tab,isAdmin]);   // #users link opened by a non-admin
   useEffect(()=>{ // re-read from server so admin changes apply without signing out
     _sb.auth.getUser().then(({data})=>{ if(data?.user) setIsAdmin(data.user.app_metadata?.role==="admin"); });
@@ -4552,7 +4553,8 @@ function MainApp({ user, onSignOut }) {
       <div style={{position:"absolute",right:0,top:"calc(100% + 6px)",zIndex:951,background:C.white,borderRadius:8,boxShadow:"0 12px 32px rgba(0,0,0,.25)",minWidth:230,overflow:"hidden",border:`1px solid ${C.border}`}}>
         <div style={{padding:"12px 14px",borderBottom:`1px solid ${C.border}`}}>
           <div style={{fontSize:11,color:C.textLight}}>Signed in as</div>
-          <div style={{fontSize:13,fontWeight:700,color:C.navy,overflowWrap:"anywhere"}}>{user?.email}</div>
+          {user?.user_metadata?.full_name&&<div style={{fontSize:13,fontWeight:700,color:C.navy}}>{user.user_metadata.full_name}</div>}
+          <div style={{fontSize:user?.user_metadata?.full_name?12:13,fontWeight:user?.user_metadata?.full_name?400:700,color:user?.user_metadata?.full_name?C.textMid:C.navy,overflowWrap:"anywhere"}}>{user?.email}</div>
           <div style={{fontSize:11,color:C.textLight,marginTop:2}}>{isAdmin?"Administrator":"Staff"} · {loading?"Syncing…":"🟢 Live"}</div>
         </div>
         <button onClick={()=>{setMenuOpen(false);onSignOut();}} style={{display:"block",width:"100%",textAlign:"left",padding:"12px 14px",minHeight:44,background:"none",border:"none",fontSize:14,fontWeight:600,color:C.navy,cursor:"pointer"}}>Sign out</button>
@@ -4630,6 +4632,41 @@ function MainApp({ user, onSignOut }) {
   );
 }
 
+// ─── Activity check-in ────────────────────────────────────────────────────────
+// Tells the server "this user is in the app, on this tab" so admins can see who's
+// online on the Users tab (supabase-migration-user-activity.sql). Kept cheap:
+// on load, every 2 min while the tab is visible, on returning to the tab, and on
+// tab changes (at most every 30 s). If the server says the account was
+// deactivated, the person is signed out. Other failures are ignored.
+const ACTIVITY_EVERY_MS=2*60*1000, ACTIVITY_NAV_MS=30*1000;
+function useActivityHeartbeat(path,onDeactivated){
+  const last=useRef(0);
+  const pathRef=useRef(path); pathRef.current=path;
+  const offRef=useRef(onDeactivated); offRef.current=onDeactivated;
+  function send(force){
+    if(typeof document!=="undefined"&&document.visibilityState!=="visible") return;
+    const now=Date.now();
+    if(!force&&now-last.current<ACTIVITY_NAV_MS) return;
+    last.current=now;
+    _sb.rpc("touch_user_activity",{p_path:pathRef.current}).then(({data,error})=>{
+      if(!error&&data===false&&offRef.current) offRef.current();
+    },()=>{});
+  }
+  useEffect(()=>{
+    send(true);
+    const t=setInterval(()=>send(true),ACTIVITY_EVERY_MS);
+    const onVis=()=>{ if(document.visibilityState==="visible") send(true); };
+    document.addEventListener("visibilitychange",onVis);
+    return ()=>{ clearInterval(t); document.removeEventListener("visibilitychange",onVis); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[]);
+  useEffect(()=>{ send(false); },[path]); // eslint-disable-line react-hooks/exhaustive-deps
+}
+function signOutDeactivated(onSignOut){
+  window.alert("Your account has been deactivated. Contact your administrator for access.");
+  onSignOut();
+}
+
 // ─── Users Tab (admin only) ───────────────────────────────────────────────────
 async function callManageUsers(body){
   const {data,error}=await _sb.functions.invoke("manage-users",{body});
@@ -4642,137 +4679,250 @@ async function callManageUsers(body){
   return data;
 }
 
+const ONLINE_WINDOW_MS=5*60*1000;
+const USER_ROLES={admin:{label:"Administrator",color:"red"},staff:{label:"TGO Staff",color:"amber"},fabricator:{label:"Fabricator",color:"green"}};
+const USER_ROLE_HELP={
+  admin:"👑 Administrator — full app, plus adding and managing users",
+  staff:"🔧 TGO Staff — full app: warehouse, orders & shipping, purchasing",
+  fabricator:"🏭 Fabricator — sees only their company's shipment checklists",
+};
+function activityPageLabel(path){
+  if(!path) return null;
+  if(path==="fabricator") return "Fabricator checklist";
+  return TAB_META[path]?.label||path;
+}
+function userTimeAgo(d){
+  const s=Math.max(0,Math.round((Date.now()-d.getTime())/1000));
+  if(s<60) return "just now";
+  const units=[[31536000,"year"],[2592000,"month"],[604800,"week"],[86400,"day"],[3600,"hour"],[60,"minute"]];
+  for(const [n,u] of units){ if(s>=n){ const v=Math.floor(s/n); return `${v} ${u}${v>1?"s":""} ago`; } }
+  return "just now";
+}
+const userFmtDateTime=d=>d.toLocaleString(undefined,{month:"2-digit",day:"2-digit",year:"numeric",hour:"numeric",minute:"2-digit"});
+const userFmtDate=d=>d?new Date(d).toLocaleDateString(undefined,{month:"2-digit",day:"2-digit",year:"numeric"}):"—";
+
+// Combines the app check-in (precise) with Supabase session refreshes (about hourly;
+// also covers time before check-ins existed).
+function activityFor(a){
+  if(!a) return {kind:"unknown"};
+  const times=[a.last_seen_at,a.last_session_at,a.last_sign_in_at].filter(Boolean).map(t=>new Date(t));
+  if(!times.length) return {kind:"never"};
+  const latest=new Date(Math.max(...times));
+  const seen=a.last_seen_at?new Date(a.last_seen_at):null;
+  if(seen&&Date.now()-seen.getTime()<ONLINE_WINDOW_MS) return {kind:"online",at:seen,page:activityPageLabel(a.last_path)};
+  return {kind:"seen",at:latest,page:seen&&seen.getTime()===latest.getTime()?activityPageLabel(a.last_path):null};
+}
+function ActivityCell({a,signIn}){
+  const title=signIn?`Last sign-in: ${userFmtDateTime(new Date(signIn))}`:"Never signed in";
+  const sub=t=>t&&<span style={{fontSize:11,color:C.textLight}}>{t}</span>;
+  if(a.kind==="online") return <span title={title} style={{display:"inline-flex",flexDirection:"column"}}>
+    <span style={{display:"inline-flex",alignItems:"center",gap:6,color:C.greenText,fontWeight:700,fontSize:13,whiteSpace:"nowrap"}}>
+      <span style={{width:8,height:8,borderRadius:"50%",background:"#2EA043",boxShadow:"0 0 0 3px rgba(46,160,67,.2)"}}/>Online now
+    </span>{sub(a.page)}</span>;
+  if(a.kind==="seen") return <span title={`${userFmtDateTime(a.at)} — ${title}`} style={{display:"inline-flex",flexDirection:"column",fontSize:13,color:C.textDark}}>
+    {userTimeAgo(a.at)}{sub(a.page)}</span>;
+  if(a.kind==="never") return <span title={title} style={{fontSize:13,color:C.textLight}}>Never signed in</span>;
+  return <span style={{color:C.textLight}}>—</span>;
+}
+
 function UsersTab({ currentUserId }) {
+  const isPhone=useIsPhone();
   const [users,setUsers]=useState([]);
+  const [activity,setActivity]=useState({});        // user_id -> activity row
+  const [, setTick]=useState(0);                      // keeps "x minutes ago" current
   const [loading,setLoading]=useState(true);
-  const [email,setEmail]=useState("");
-  const [role,setRole]=useState("staff");
-  const [fabId,setFabId]=useState("");
   const [fabs,setFabs]=useState([]);
   const [busy,setBusy]=useState(false);
-  const [msg,setMsg]=useState(null); // {type:"ok"|"err", text}
+  const [msg,setMsg]=useState(null);                  // {type:"ok"|"err", text}
+  const [showInvite,setShowInvite]=useState(false);
+  const blankInvite={fullName:"",email:"",role:"staff",fabricatorId:""};
+  const [inv,setInv]=useState(blankInvite);
+  const [invErr,setInvErr]=useState(null);
+  const [editing,setEditing]=useState(null);          // draft copy of the user being edited
+  const [editErr,setEditErr]=useState(null);
+  const [showInactive,setShowInactive]=useState(true);
 
+  async function loadActivity(){
+    const {data,error}=await _sb.rpc("admin_user_activity");
+    if(error) return;   // e.g. migration not run yet — Activity just shows "—"
+    setActivity(Object.fromEntries((data||[]).map(a=>[a.user_id,a])));
+  }
   async function load(){
-    setLoading(true);
     try{ const d=await callManageUsers({action:"list"}); setUsers(d.users||[]); }
     catch(e){ setMsg({type:"err",text:e.message}); }
     setLoading(false);
+    loadActivity();
   }
   useEffect(()=>{ load(); _sb.from("fabricators").select("*").eq("active",true).order("name").then(({data})=>setFabs(data||[])); },[]);
+  useEffect(()=>{ const t=setInterval(()=>{ loadActivity(); setTick(n=>n+1); },60*1000); return ()=>clearInterval(t); },[]);
   const fabName=id=>fabs.find(f=>f.id===id)?.name||id;
 
-  async function changeRole(u,newRole,newFab){
-    if(newRole==="fabricator"&&!newFab){ setMsg({type:"err",text:"Choose the fabricator company first."}); return; }
-    if(!window.confirm(`Change ${u.email} to ${newRole==="fabricator"?"Fabricator ("+fabName(newFab)+")":newRole==="admin"?"Admin":"Staff"}?`)) return;
-    setBusy(true); setMsg(null);
-    try{ await callManageUsers({action:"set_role",userId:u.id,role:newRole,fabricatorId:newFab||undefined}); await load(); }
-    catch(e){ setMsg({type:"err",text:e.message}); }
-    setBusy(false);
-  }
-
   async function invite(){
-    const addr=email.trim().toLowerCase();
-    if(!addr) return;
-    if(role==="fabricator"&&!fabId){ setMsg({type:"err",text:"Choose the fabricator company."}); return; }
-    setBusy(true); setMsg(null);
+    setInvErr(null); setMsg(null);
+    const addr=inv.email.trim().toLowerCase();
+    if(!inv.fullName.trim()||!addr){ setInvErr("Name and email are required."); return; }
+    if(inv.role==="fabricator"&&!inv.fabricatorId){ setInvErr("Choose the fabricator company."); return; }
+    setBusy(true);
     try{
-      await callManageUsers({action:"invite",email:addr,role,fabricatorId:role==="fabricator"?fabId:undefined,redirectTo:window.location.origin});
-      setMsg({type:"ok",text:`Invitation sent to ${addr}. They'll get an email with a sign-in link.`});
-      setEmail(""); setRole("staff"); setFabId("");
+      await callManageUsers({action:"invite",email:addr,fullName:inv.fullName.trim(),role:inv.role,
+        fabricatorId:inv.role==="fabricator"?inv.fabricatorId:undefined,redirectTo:window.location.origin});
+      setMsg({type:"ok",text:`Invitation sent to ${addr} — they'll get an email with a sign-in link.`});
+      setInv(blankInvite); setShowInvite(false);
       await load();
-    }catch(e){ setMsg({type:"err",text:e.message}); }
+    }catch(e){ setInvErr(e.message); }
     setBusy(false);
   }
 
-  async function toggleAdmin(u){
-    const verb=u.isAdmin?"Remove admin rights from":"Make admin:";
-    if(!window.confirm(`${verb} ${u.email}?`)) return;
+  async function toggleActive(u){
+    const verb=u.active?"Deactivate":"Reactivate";
+    const note=u.active?"\n\nThey won't be able to sign in. Their history stays in the app, and you can reactivate them any time.":"";
+    if(!window.confirm(`${verb} ${u.name||u.email}?${note}`)) return;
     setBusy(true); setMsg(null);
-    try{ await callManageUsers({action:"set_admin",userId:u.id,isAdmin:!u.isAdmin}); await load(); }
+    try{ await callManageUsers({action:"set_active",userId:u.id,active:!u.active}); await load(); }
     catch(e){ setMsg({type:"err",text:e.message}); }
     setBusy(false);
   }
 
-  async function remove(u){
-    if(!window.confirm(`Remove ${u.email}? They will no longer be able to sign in.`)) return;
-    setBusy(true); setMsg(null);
-    try{ await callManageUsers({action:"remove",userId:u.id}); setMsg({type:"ok",text:`${u.email} removed.`}); await load(); }
-    catch(e){ setMsg({type:"err",text:e.message}); }
+  function openEdit(u){
+    setEditErr(null);
+    setEditing({id:u.id,email:u.email,fullName:u.name||"",role:u.role,fabricatorId:u.fabricatorId||"",active:u.active,created:u.createdAt});
+  }
+  async function saveEdit(){
+    setEditErr(null);
+    if(!editing.fullName.trim()){ setEditErr("Name is required."); return; }
+    if(editing.role==="fabricator"&&!editing.fabricatorId){ setEditErr("Choose the fabricator company."); return; }
+    setBusy(true);
+    try{
+      await callManageUsers({action:"update",userId:editing.id,fullName:editing.fullName.trim(),role:editing.role,
+        fabricatorId:editing.role==="fabricator"?editing.fabricatorId:undefined,active:editing.active});
+      setEditing(null); await load();
+    }catch(e){ setEditErr(e.message); }
+    setBusy(false);
+  }
+  async function removeUser(){
+    if(!window.confirm(`Permanently remove ${editing.email}?\n\nThis deletes their login. Their name stays on past audit-log entries. To just block access, set them Inactive instead.`)) return;
+    setBusy(true); setEditErr(null);
+    try{ await callManageUsers({action:"remove",userId:editing.id}); setMsg({type:"ok",text:`${editing.email} removed.`}); setEditing(null); await load(); }
+    catch(e){ setEditErr(e.message); }
     setBusy(false);
   }
 
-  const fmt=d=>d?new Date(d).toLocaleDateString(undefined,{month:"short",day:"numeric",year:"numeric"}):null;
   const card={background:C.white,border:`1.5px solid ${C.border}`,borderRadius:8,padding:20,marginBottom:20};
+  const th={textAlign:"left",fontSize:11,fontWeight:800,color:C.textMid,textTransform:"uppercase",letterSpacing:.8,padding:"10px 10px",borderBottom:`2px solid ${C.border}`,whiteSpace:"nowrap"};
+  const td={padding:"12px 10px",borderBottom:`1px solid ${C.border}`,verticalAlign:"middle",fontSize:13};
+  const smallBtn={padding:"6px 12px",fontSize:12};
+  const onlineCount=users.filter(u=>activityFor(activity[u.id]).kind==="online").length;
+  const inactiveCount=users.filter(u=>!u.active).length;
+  const shown=users.filter(u=>showInactive||u.active);
+  const roleBadge=u=><Badge color={USER_ROLES[u.role]?.color||"gray"}>{USER_ROLES[u.role]?.label||u.role}</Badge>;
+  const statusBadge=u=><Badge color={u.active?"green":"gray"}>{u.active?"Active":"Inactive"}</Badge>;
+  const company=u=>u.role==="fabricator"?fabName(u.fabricatorId):"TGO Technologies";
+  const actions=u=>{ const self=u.id===currentUserId;
+    return <div style={{display:"flex",gap:8,flexWrap:"nowrap"}}>
+      <Btn variant="outline" onClick={()=>openEdit(u)} disabled={busy} style={smallBtn}>Edit</Btn>
+      {!self&&<Btn variant={u.active?"danger":"outline"} onClick={()=>toggleActive(u)} disabled={busy} style={smallBtn}>{u.active?"Deactivate":"Reactivate"}</Btn>}
+    </div>; };
+  const nameCell=u=><div style={{minWidth:0}}>
+    <div style={{fontWeight:700,color:C.navy}}>{u.name||<span style={{color:C.textLight,fontWeight:400,fontStyle:"italic"}}>No name</span>}{u.id===currentUserId&&<span style={{fontSize:11,color:C.textLight,fontWeight:400}}> (you)</span>}</div>
+    <div style={{fontSize:12,color:C.textMid,overflowWrap:"anywhere"}}>{u.email}</div>
+  </div>;
 
   return (
     <div>
-      <div style={card}>
-        <SectionTitle>Add User</SectionTitle>
-        <div style={{display:"flex",gap:10,flexWrap:"wrap",alignItems:"flex-end"}}>
-          <div style={{flex:"1 1 240px"}}>
-            <Field label="Email">
-              <input type="email" value={email} onChange={e=>setEmail(e.target.value)}
-                onKeyDown={e=>e.key==="Enter"&&invite()} placeholder="name@company.com"
-                style={{...inputStyle,width:"100%"}}/>
-            </Field>
-          </div>
-          <Btn variant="navy" onClick={invite} disabled={!email.trim()||busy}>{busy?"Working…":"✉ Send Invite"}</Btn>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:12,flexWrap:"wrap",marginBottom:16}}>
+        <div>
+          <div style={{fontSize:20,fontWeight:900,color:C.navy}}>Users</div>
+          <div style={{fontSize:13,color:C.textMid}}>Manage access for administrators, TGO staff, and fabricator contacts</div>
         </div>
-        <div style={{display:"flex",gap:10,flexWrap:"wrap",marginTop:12,alignItems:"center",fontSize:13,color:C.textMid}}>
-          <span>Access:</span>
-          <select value={role} onChange={e=>setRole(e.target.value)} style={{...inputStyle,padding:"4px 8px"}}>
-            <option value="staff">TGO staff (full app)</option>
-            <option value="admin">Admin (full app + users)</option>
-            <option value="fabricator">Fabricator (checklist only)</option>
-          </select>
-          {role==="fabricator"&&<select value={fabId} onChange={e=>setFabId(e.target.value)} style={{...inputStyle,padding:"4px 8px"}}>
-            <option value="">— company —</option>
-            {fabs.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}
-          </select>}
-        </div>
-        {msg&&<div style={{marginTop:14,borderRadius:6,padding:"10px 14px",fontSize:13,
-          background:msg.type==="ok"?C.greenBg:C.redLight,border:`1px solid ${msg.type==="ok"?C.greenBdr:C.redBorder}`,
-          color:msg.type==="ok"?C.greenText:C.red}}>{msg.type==="ok"?"✅":"❌"} {msg.text}</div>}
+        <Btn variant="navy" onClick={()=>{ setShowInvite(v=>!v); setInvErr(null); setMsg(null); }}>{showInvite?"Cancel":"+ Invite User"}</Btn>
       </div>
 
-      <div style={card}>
-        <SectionTitle>Users ({users.length})</SectionTitle>
-        {loading?<Spinner text="Loading users…"/>:
-          <div style={{display:"grid",gap:10}}>
-            {users.map(u=>{
-              const self=u.id===currentUserId;
-              return (
-                <div key={u.id} style={{border:`1px solid ${C.border}`,borderRadius:6,padding:"12px 14px",display:"flex",flexWrap:"wrap",gap:10,alignItems:"center",justifyContent:"space-between"}}>
-                  <div style={{minWidth:0,flex:"1 1 220px"}}>
-                    <div style={{fontSize:14,fontWeight:700,color:C.navy,wordBreak:"break-all"}}>
-                      {u.email} {self&&<span style={{fontSize:11,color:C.textLight,fontWeight:400}}>(you)</span>}
-                    </div>
-                    <div style={{display:"flex",gap:6,marginTop:6,flexWrap:"wrap",alignItems:"center"}}>
-                      {u.role==="admin"&&<Badge color="amber">Admin</Badge>}
-                      {u.role==="fabricator"&&<Badge color="blue">🏭 Fabricator · {fabName(u.fabricatorId)}</Badge>}
-                      {u.lastSignInAt
-                        ?<span style={{fontSize:11,color:C.textLight}}>Last sign-in {fmt(u.lastSignInAt)}</span>
-                        :<Badge color="gray">Invited {fmt(u.invitedAt||u.createdAt)} · not signed in yet</Badge>}
-                    </div>
-                  </div>
-                  {!self&&<div style={{display:"flex",gap:8}}>
-                    {u.role!=="fabricator"&&<Btn variant="outline" onClick={()=>toggleAdmin(u)} disabled={busy} style={{padding:"6px 12px",fontSize:12}}>
-                      {u.isAdmin?"Remove admin":"Make admin"}
-                    </Btn>}
-                    <select value="" disabled={busy} onChange={e=>{ const v=e.target.value; e.target.value=""; if(!v) return;
-                        if(v==="staff"||v==="admin") changeRole(u,v); else changeRole(u,"fabricator",v); }}
-                      style={{...inputStyle,padding:"4px 8px",fontSize:12}}>
-                      <option value="">Change access…</option>
-                      {u.role!=="staff"&&<option value="staff">→ TGO staff</option>}
-                      {fabs.filter(f=>!(u.role==="fabricator"&&u.fabricatorId===f.id)).map(f=><option key={f.id} value={f.id}>→ Fabricator: {f.name}</option>)}
-                    </select>
-                    <Btn variant="danger" onClick={()=>remove(u)} disabled={busy} style={{padding:"6px 12px",fontSize:12}}>Remove</Btn>
-                  </div>}
-                </div>
-              );
-            })}
-          </div>}
+      {showInvite&&<div style={card}>
+        <SectionTitle>Invite New User</SectionTitle>
+        <div style={{fontSize:13,color:C.textMid,marginBottom:14}}>A sign-in link will be emailed to them. They click it to get in — no password needed.</div>
+        <div style={{display:"grid",gridTemplateColumns:isPhone?"1fr":"1fr 1fr",gap:12}}>
+          <Field label="Full name *"><input value={inv.fullName} onChange={e=>setInv({...inv,fullName:e.target.value})} placeholder="e.g. John Smith" style={{...inputStyle,width:"100%"}}/></Field>
+          <Field label="Email *"><input type="email" value={inv.email} onChange={e=>setInv({...inv,email:e.target.value})} onKeyDown={e=>e.key==="Enter"&&invite()} placeholder="name@company.com" autoCapitalize="off" style={{...inputStyle,width:"100%"}}/></Field>
+          <Sel label="Role *" value={inv.role} onChange={e=>setInv({...inv,role:e.target.value,fabricatorId:""})}>
+            <option value="staff">TGO Staff</option><option value="admin">Administrator</option><option value="fabricator">Fabricator</option>
+          </Sel>
+          {inv.role==="fabricator"&&<Sel label="Fabricator company *" value={inv.fabricatorId} onChange={e=>setInv({...inv,fabricatorId:e.target.value})}>
+            <option value="">Select company…</option>{fabs.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}
+          </Sel>}
+        </div>
+        <div style={{marginTop:12,background:C.offWhite,border:`1px solid ${C.border}`,borderRadius:6,padding:"10px 14px",fontSize:13,color:C.textMid}}>{USER_ROLE_HELP[inv.role]}</div>
+        {invErr&&<div style={{marginTop:12,borderRadius:6,padding:"10px 14px",fontSize:13,background:C.redLight,border:`1px solid ${C.redBorder}`,color:C.red}}>⚠ {invErr}</div>}
+        <div style={{marginTop:14}}><Btn variant="navy" onClick={invite} disabled={busy}>{busy?"Sending…":"✉ Send Invitation"}</Btn></div>
+      </div>}
+
+      {msg&&<div style={{marginBottom:16,borderRadius:6,padding:"10px 14px",fontSize:13,
+        background:msg.type==="ok"?C.greenBg:C.redLight,border:`1px solid ${msg.type==="ok"?C.greenBdr:C.redBorder}`,
+        color:msg.type==="ok"?C.greenText:C.red}}>{msg.type==="ok"?"✅":"❌"} {msg.text}</div>}
+
+      <div style={{...card,padding:isPhone?14:20}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:6}}>
+          <SectionTitle>All Users</SectionTitle>
+          <div style={{display:"flex",alignItems:"center",gap:14,fontSize:12,color:C.textMid,marginBottom:14}}>
+            <span>{users.length} user{users.length!==1?"s":""}{onlineCount>0&&<> · <span style={{color:C.greenText,fontWeight:700}}>● {onlineCount} online now</span></>}</span>
+            {inactiveCount>0&&<label style={{display:"flex",alignItems:"center",gap:5,cursor:"pointer"}}>
+              <input type="checkbox" checked={showInactive} onChange={e=>setShowInactive(e.target.checked)}/>Show inactive ({inactiveCount})
+            </label>}
+          </div>
+        </div>
+        {loading?<Spinner text="Loading users…"/>
+        :isPhone?<div style={{display:"grid",gap:10}}>
+          {shown.map(u=><div key={u.id} style={{border:`1px solid ${C.border}`,borderRadius:6,padding:12,opacity:u.active?1:.75}}>
+            {nameCell(u)}
+            <div style={{display:"flex",gap:6,flexWrap:"wrap",margin:"8px 0"}}>{roleBadge(u)}{statusBadge(u)}{u.role==="fabricator"&&<Badge color="blue">🏭 {fabName(u.fabricatorId)}</Badge>}</div>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-end",gap:8,marginBottom:10}}>
+              <ActivityCell a={activityFor(activity[u.id])} signIn={activity[u.id]?.last_sign_in_at||u.lastSignInAt}/>
+              <span style={{fontSize:11,color:C.textLight}}>Joined {userFmtDate(u.createdAt)}</span>
+            </div>
+            {actions(u)}
+          </div>)}
+        </div>
+        :<div style={{overflowX:"auto",margin:"0 -4px"}}>
+          <table style={{width:"100%",borderCollapse:"collapse"}}>
+            <thead><tr>{["Name","Role","Company","Status","Activity","Joined","Actions"].map(h=><th key={h} style={th}>{h}</th>)}</tr></thead>
+            <tbody>{shown.map(u=><tr key={u.id} style={{opacity:u.active?1:.7}}>
+              <td style={td}>{nameCell(u)}</td>
+              <td style={td}>{roleBadge(u)}</td>
+              <td style={{...td,fontSize:12,color:C.textMid}}>{company(u)}</td>
+              <td style={td}>{statusBadge(u)}</td>
+              <td style={td}><ActivityCell a={activityFor(activity[u.id])} signIn={activity[u.id]?.last_sign_in_at||u.lastSignInAt}/></td>
+              <td style={{...td,fontSize:12,color:C.textMid,whiteSpace:"nowrap"}}>{userFmtDate(u.createdAt)}</td>
+              <td style={td}>{actions(u)}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>}
       </div>
+
+      {editing&&(()=>{ const self=editing.id===currentUserId;
+        return <Modal title="Edit User" width={520} onClose={()=>!busy&&setEditing(null)}>
+          <div style={{fontSize:13,color:C.textMid,marginBottom:14,overflowWrap:"anywhere"}}>{editing.email} · joined {userFmtDate(editing.created)}</div>
+          <div style={{display:"grid",gridTemplateColumns:isPhone?"1fr":"1fr 1fr",gap:12}}>
+            <div style={{gridColumn:"1 / -1"}}><Field label="Full name *"><input value={editing.fullName} onChange={e=>setEditing({...editing,fullName:e.target.value})} style={{...inputStyle,width:"100%"}}/></Field></div>
+            <Sel label="Role *" value={editing.role} disabled={self} onChange={e=>setEditing({...editing,role:e.target.value,fabricatorId:e.target.value==="fabricator"?editing.fabricatorId:""})}>
+              <option value="staff">TGO Staff</option><option value="admin">Administrator</option><option value="fabricator">Fabricator</option>
+            </Sel>
+            <Sel label="Status" value={editing.active?"active":"inactive"} disabled={self} onChange={e=>setEditing({...editing,active:e.target.value==="active"})}>
+              <option value="active">Active</option><option value="inactive">Inactive — cannot sign in</option>
+            </Sel>
+            {editing.role==="fabricator"&&<div style={{gridColumn:"1 / -1"}}><Sel label="Fabricator company *" value={editing.fabricatorId} onChange={e=>setEditing({...editing,fabricatorId:e.target.value})}>
+              <option value="">Select company…</option>{fabs.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}
+            </Sel></div>}
+          </div>
+          <div style={{marginTop:12,background:C.offWhite,border:`1px solid ${C.border}`,borderRadius:6,padding:"10px 14px",fontSize:13,color:C.textMid}}>{USER_ROLE_HELP[editing.role]}</div>
+          {self&&<div style={{fontSize:12,color:C.textLight,marginTop:10}}>You can't change your own role or deactivate yourself — ask another admin.</div>}
+          {editErr&&<div style={{marginTop:12,borderRadius:6,padding:"10px 14px",fontSize:13,background:C.redLight,border:`1px solid ${C.redBorder}`,color:C.red}}>⚠ {editErr}</div>}
+          <div style={{display:"flex",gap:8,marginTop:18,justifyContent:"space-between",flexWrap:"wrap"}}>
+            {!self&&!editing.active?<Btn variant="ghost" onClick={removeUser} disabled={busy} style={{color:C.red,paddingLeft:0}}>🗑 Remove permanently</Btn>:<span/>}
+            <div style={{display:"flex",gap:8}}>
+              <Btn variant="outline" onClick={()=>setEditing(null)} disabled={busy}>Cancel</Btn>
+              <Btn variant="navy" onClick={saveEdit} disabled={busy}>{busy?"Saving…":"Save Changes"}</Btn>
+            </div>
+          </div>
+        </Modal>; })()}
     </div>
   );
 }
@@ -4804,6 +4954,7 @@ function AuditLogTab() {
     kit_add:"Kit Added",kit_edit:"Kit Edited",kit_delete:"Kit Deleted",kit_line_save:"Kit Line",kit_line_delete:"Kit Line Removed",
     list_type_edit:"Pick Time Changed",packing_list_load:"Packing List Loaded",packing_list_delete:"Packing List Removed",procurement_save:"Procurement Settings",
     po_create:"PO Created",po_status:"PO Status",po_edit:"PO Edited",po_delete:"PO Deleted",
+    user_invite:"User Invited",user_update:"User Edited",user_deactivate:"User Deactivated",user_reactivate:"User Reactivated",user_remove:"User Removed",
   };
   const actionColors={
     stock_adjust:"green",part_add:"blue",supplier_add:"blue",supplier_link:"navy",
@@ -4813,6 +4964,7 @@ function AuditLogTab() {
     vessel_model_add:"blue",vessel_model_edit:"blue",vessel_model_delete:"red",control_line_save:"navy",control_line_delete:"red",
     kit_add:"blue",kit_edit:"blue",kit_delete:"red",kit_line_save:"navy",kit_line_delete:"red",
     list_type_edit:"amber",procurement_save:"amber",po_create:"green",po_status:"amber",po_edit:"navy",po_delete:"red",
+    user_invite:"blue",user_update:"navy",user_deactivate:"red",user_reactivate:"green",user_remove:"red",
   };
 
   const users=[...new Set(logs.map(l=>l.user_email))].filter(Boolean);
@@ -4931,6 +5083,7 @@ function FabricatorAppSafe(props){
 }
 
 function FabricatorApp({ user, onSignOut }) {
+  useActivityHeartbeat("fabricator",()=>signOutDeactivated(onSignOut));
   const [list,setList]=useState(null);
   const [openId,setOpenId]=useState(null);
   const [lp,setLp]=useState(null);
