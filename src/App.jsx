@@ -1124,8 +1124,33 @@ function CameraScanner({ onScan, onClose, hint="" }) {
 // Primary id = "CT-" + new part number (e.g. CT-5100). The old number is kept as legacy_part_no.
 // Parts still waiting for a new number keep CT-<old number> and show a Pending flag (old CT-BC-#### labels still scan).
 const PART_PREFIX = "CT-";
+// A bin label QR holds a link to the part (…/#part=CT-5109); scanning it in the app reads the part #.
+function partFromLink(raw){
+  const m=/[#?&]part=([^&#\s]+)/i.exec(raw||"");
+  if(!m) return raw;
+  try{ return decodeURIComponent(m[1]); }catch(_){ return m[1]; }
+}
+// A link opened from outside the app (#part=…) is remembered across the sign-in, so a magic-link
+// login still lands on the part. It expires after 30 minutes.
+const OPEN_PART_KEY="ct_open_part";
+function rememberPartLink(){
+  try{
+    const h=window.location.hash||"";
+    if(!/^#part=/i.test(h)) return;
+    localStorage.setItem(OPEN_PART_KEY,JSON.stringify({id:partFromLink(h),at:Date.now()}));
+    window.history.replaceState(null,"",window.location.pathname+window.location.search+"#parts");
+  }catch(_){ }
+}
+function takePartLink(){
+  try{
+    const v=JSON.parse(localStorage.getItem(OPEN_PART_KEY)||"null");
+    localStorage.removeItem(OPEN_PART_KEY);
+    return v&&v.id&&Date.now()-(+v.at||0)<30*60*1000?v.id:null;
+  }catch(_){ return null; }
+}
+if(typeof window!=="undefined") rememberPartLink();
 function findPartsByCode(parts, raw){
-  const t=(raw||"").trim().toUpperCase();
+  const t=(partFromLink(raw)||"").trim().toUpperCase();
   if(!t) return [];
   const exact=parts.find(x=>x.id.toUpperCase()===t);
   if(exact) return [exact];
@@ -1984,13 +2009,22 @@ function MovePendingList({ parts, onOpen }){
   </div>;
 }
 
-function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, replenByPart, lps, onOpenLabels }) {
+function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, replenByPart, lps, onOpenLabels, partFocus, onPartFocusDone }) {
   const [movePartOf,setMovePartOf]=useState(null);
   const [search,setSearch]=useState("");
   const [filter,setFilter]=useState("All");
   const [showAdd,setShowAdd]=useState(false);
   const [showImport,setShowImport]=useState(false);
   const [viewPart,setViewPart]=useState(null);
+  const [focusMsg,setFocusMsg]=useState("");
+  // Opened from a bin label QR code (#part=…): show that part's detail popup once the parts have loaded.
+  useEffect(()=>{
+    if(!partFocus||!parts.length) return;
+    const p=findPartByCode(parts,partFocus.id);
+    if(p){ setViewPart(p); setFocusMsg(""); }
+    else setFocusMsg(`No part matches "${partFocus.id}" from the scanned label.`);
+    onPartFocusDone&&onPartFocusDone();
+  },[partFocus,parts.length]);
   const [form,setForm]=useState({newPartNo:"",legacyPartNo:"",description:"",category:"Containment",uom:"EA",location:"",minStock:"",stock:""});
   const [saving,setSaving]=useState(false);
   const [showInactive,setShowInactive]=useState(false);
@@ -2001,6 +2035,7 @@ function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, reple
   const sc=p=>stockStatus(p,replenByPart?.get(p.id)).color;
   const sl=p=>stockStatus(p,replenByPart?.get(p.id)).label;
   return <div>
+    {focusMsg&&<div style={{background:C.warnBg||"#FFF4E5",border:`1px solid ${C.border}`,borderRadius:7,padding:"10px 14px",marginBottom:12,fontSize:13,display:"flex",justifyContent:"space-between",gap:12}}><span>⚠ {focusMsg}</span><button onClick={()=>setFocusMsg("")} style={{border:"none",background:"none",cursor:"pointer",fontSize:16}}>×</button></div>}
     <div style={{display:"flex",gap:10,marginBottom:18,flexWrap:"wrap",alignItems:"center"}}>
       <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search part no., old no. or description…" style={{...inputStyle,flex:1,minWidth:180}}/>
       <select value={filter} onChange={e=>setFilter(e.target.value)} style={inputStyle}>{cats.map(c=><option key={c}>{c}</option>)}</select>
@@ -4703,6 +4738,12 @@ function MainApp({ user, onSignOut }) {
   const lastTabRef=useRef({});
   const [lpFocus,setLpFocus]=useState(null);       // {id, pick} — open an LP from another tab
   const [orderFocus,setOrderFocus]=useState(null); // {id} — open an order from another tab
+  const [partFocus,setPartFocus]=useState(()=>{ const id=takePartLink(); return id?{id}:null; }); // {id} — bin label QR link
+  useEffect(()=>{ if(partFocus) setTab("parts"); },[]);
+  useEffect(()=>{ // a QR link opened while the app is already open in this tab
+    const f=()=>{ if(!/^#part=/i.test(window.location.hash||"")) return; rememberPartLink(); const id=takePartLink(); if(id){ setPartFocus({id}); setTabRaw("parts"); } };
+    window.addEventListener("hashchange",f); return ()=>window.removeEventListener("hashchange",f);
+  },[]);
   const openLp=(id,pick=false)=>{ setLpFocus({id,pick}); setTab("lp"); };
   const openOrder=(id)=>{ setOrderFocus({id}); setTab("orders"); };
   const {fabricators,parts,suppliers,lps,labelQueue,mfgBarcodes,supplierStock,packingSlipTypes,customers,
@@ -4798,7 +4839,7 @@ function MainApp({ user, onSignOut }) {
         {error&&<div style={{background:C.redLight,border:`1px solid ${C.redBorder}`,borderRadius:8,padding:"14px 18px",marginBottom:16,color:C.red,fontSize:13}}>❌ {error}</div>}
         {loading?<Spinner text="Loading from Supabase…"/>
           :tab==="scan"?<ScanTab onOpenLabels={()=>setTab("binlabels")} purchaseOrders={purchaseOrders} poLines={poLines} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} lps={lps} mfgBarcodes={mfgBarcodes} actions={actions}/>
-          :tab==="parts"?<PartsTab lps={lps} onOpenLabels={()=>setTab("binlabels")} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions}/>
+          :tab==="parts"?<PartsTab partFocus={partFocus} onPartFocusDone={()=>setPartFocus(null)} lps={lps} onOpenLabels={()=>setTab("binlabels")} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions}/>
           :tab==="suppliers"?<SuppliersTab suppliers={suppliers} parts={parts} actions={actions}/>
           :tab==="customers"?<CustomersTab customers={customers} lps={lps} actions={actions}/>
           :tab==="inventory"?<InventoryTab parts={parts} suppliers={suppliers} replen={replen} onOpenReplenishment={()=>setTab("replenish")}/>

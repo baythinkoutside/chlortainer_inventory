@@ -76,6 +76,13 @@ export const LABEL_SIZES = {
 };
 const kindOf = (size) => size.kind || "bin";
 
+// Bin label QR codes hold a link to the part in this app (…/#part=CT-5109). A phone camera opens it
+// straight to the part's detail popup; the in-app scanner reads the part # out of the link.
+export function partLink(id) {
+  const base = typeof window !== "undefined" ? window.location.origin + window.location.pathname : "";
+  return `${base}#part=${encodeURIComponent(id)}`;
+}
+
 // Default print-scaling correction for "adjustable" sheet presets (measured from a 5160 test sheet:
 // the printer output came out ~96.3% size, centred on the page).
 // Each adjusted stock keeps its own setting (stock.defaultCal overrides this default).
@@ -166,7 +173,7 @@ function labelHtml(p, size, opts) {
       </div>
     </div>
     <div class="bot">
-      <div class="qr" data-code="${id}"></div>
+      <div class="qr" data-code="${esc(partLink(p.id))}"></div>
       <svg class="c128" data-code="${id}"></svg>
     </div>
   </div>`;
