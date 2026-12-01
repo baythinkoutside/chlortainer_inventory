@@ -428,6 +428,25 @@ function useData() {
     await logAudit(active?"part_reactivate":"part_deactivate","part",partId,{reason:reason||undefined});
     await fetchAll();
   }
+  // Bin moves: {to} places the part; {pending:true} pulls it and sets it aside; {inactiveReason} retires it.
+  async function movePart(partId,{to=null,pending=false,inactiveReason=null}={}){
+    const {data:pr,error}=await _sb.from("parts").select("location,move_from,move_pending_at").eq("id",partId).single();
+    if(error) throw new Error(error.message);
+    const from=pr?.location||pr?.move_from||null;
+    const clear={move_from:null,move_pending_at:null,move_pending_by:null};
+    if(inactiveReason!=null){
+      await dbRun(_sb.from("parts").update({active:false,inactive_reason:inactiveReason,...clear}).eq("id",partId));
+      await logAudit("part_deactivate","part",partId,{reason:inactiveReason,from_location:from,source:"move"});
+    }else if(to){
+      if(!/^(R\d+-S[1-6]-B\d{2}|FL-\d{2})$/.test(to)) throw new Error("Choose a full location (rack, shelf and bin, or a floor spot).");
+      await dbRun(_sb.from("parts").update({location:to,...clear}).eq("id",partId));
+      await logAudit(pr?.move_pending_at?"part_move_in":"part_move","part",partId,{field:"location",from,to});
+    }else if(pending){
+      await dbRun(_sb.from("parts").update({location:null,move_from:from,move_pending_at:new Date().toISOString(),move_pending_by:getCurrentUser()?.email||null}).eq("id",partId));
+      await logAudit("part_move_out","part",partId,{field:"location",from,to:null});
+    }else throw new Error("Nothing to do.");
+    await fetchAll();
+  }
   async function updateStock(partId,newStock,details={}){
     const part=parts.find(p=>p.id===partId);
     await _sb.from("parts").update({stock:newStock}).eq("id",partId);
@@ -920,7 +939,7 @@ function useData() {
 
   return {fabricators,parts,suppliers,lps,labelQueue,mfgBarcodes,supplierStock,packingSlipTypes,customers,
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,maintLines,procurement,purchaseOrders,poLines,
-    loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,addSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
+    loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,movePart,addSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
       saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,updateListType,
       createOrder,updateOrder,deleteOrder,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,queueItemLabels,updateLabelQueue,removeLabelQueue}};
@@ -1169,8 +1188,9 @@ function ManualEntry({ onSubmit }) {
 }
 
 // ─── Lookup Result ────────────────────────────────────────────────────────────
-function LookupResult({ result, parts, suppliers, onClear, replenByPart }) {
+function LookupResult({ result, parts, suppliers, onClear, replenByPart, lps, actions, onOpenLabels }) {
   const live=parts.find(x=>x.id===result.data.id)||result.data;
+  const [moving,setMoving]=useState(false);
   const st=stockStatus(live,replenByPart?.get(live.id));
   return (
     <div style={{display:"grid",gap:14}}>
@@ -1182,7 +1202,7 @@ function LookupResult({ result, parts, suppliers, onClear, replenByPart }) {
         <div style={{fontWeight:800,fontSize:16,color:C.navy,marginBottom:8}}>{live.description}</div>
         <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:10}}>
           {[["Category",<Badge color="navy">{live.category}</Badge>],
-            ["Location",<code style={{fontSize:13}}>{live.location}</code>],
+            ["Location",<code style={{fontSize:13,color:isMovePending(live)?C.warnText:undefined}}>{locText(live)}</code>],
             ["On Hand",<span style={{fontFamily:"monospace",fontSize:22,fontWeight:700,color:C.navy}}>{live.stock} {live.uom}</span>],
             ["Status",<Badge color={st.color}>{st.label}</Badge>]
           ].map(([l,v])=>(
@@ -1197,6 +1217,9 @@ function LookupResult({ result, parts, suppliers, onClear, replenByPart }) {
           <div style={{fontFamily:"monospace",fontSize:12,color:C.textMid,marginTop:2}}>{s.mfgPartNo} · ${s.unitCost?.toFixed(2)}/{live.uom} · {s.leadDays}d lead</div>
         </div>;
       })}
+      <MovePendingNote p={live}/>
+      {isActive(live)&&actions&&<Btn variant={isMovePending(live)?"navy":"outline"} onClick={()=>setMoving(true)} style={{justifyContent:"center",minHeight:48}}>📍 {isMovePending(live)?"Place in a new bin":"Move to another bin"}</Btn>}
+      {moving&&<MovePartModal part={live} parts={parts} lps={lps} actions={actions} onClose={()=>setMoving(false)} onOpenLabels={onOpenLabels}/>}
       <Btn variant="outline" onClick={onClear} style={{justifyContent:"center"}}>Scan Another</Btn>
     </div>
   );
@@ -1570,7 +1593,7 @@ function PickScreen({ lpId, lps, parts, mfgBarcodes, actions, onClose }) {
               return <div key={idx} style={{background:done?"#F1FAF4":C.white,border:`2px solid ${done?"#6FBF8E":C.border}`,borderRadius:10,padding:12,display:"grid",gap:10}}>
                 <div style={{display:"flex",gap:12,alignItems:"flex-start"}}>
                   <div style={{flexShrink:0,minWidth:64,textAlign:"center",background:C.navy,color:C.amber,borderRadius:8,padding:"6px 8px",fontFamily:"monospace",fontWeight:800,fontSize:14}}>
-                    <div style={{fontSize:9,color:"#C9D3DE",letterSpacing:1}}>BIN</div>{p?.location||"—"}
+                    <div style={{fontSize:9,color:"#C9D3DE",letterSpacing:1}}>BIN</div>{isMovePending(p)?"⏳ MOVE":(p?.location||"—")}
                   </div>
                   <div style={{flex:1,minWidth:0}}>
                     <div style={{fontWeight:800,fontSize:15,color:C.navy}}>{p?.description||it.description||"—"}</div>
@@ -1600,7 +1623,7 @@ function PickScreen({ lpId, lps, parts, mfgBarcodes, actions, onClose }) {
   </>);
 }
 
-function ScanTab({ parts, suppliers, lps, mfgBarcodes, actions, replenByPart, purchaseOrders, poLines }) {
+function ScanTab({ parts, suppliers, lps, mfgBarcodes, actions, replenByPart, purchaseOrders, poLines, onOpenLabels }) {
   const [mode,setMode]=useState(null);
   const [result,setResult]=useState(null);
   const [notFound,setNotFound]=useState("");
@@ -1741,7 +1764,7 @@ function ScanTab({ parts, suppliers, lps, mfgBarcodes, actions, replenByPart, pu
         {choices&&<PartChooser code={choices.code} choices={choices.list} onPick={p=>applyScan(choices.code.toUpperCase(),p)} onCancel={()=>setChoices(null)}/>}
         {notFound&&<div style={{background:C.redLight,border:`1px solid ${C.redBorder}`,borderRadius:6,padding:"10px 14px",fontSize:13,color:C.red}}>❌ No part found for <strong>{notFound}</strong></div>}
       </div>}
-      {mode==="lookup"&&result?.type==="part"&&<LookupResult replenByPart={replenByPart} result={result} parts={parts} suppliers={suppliers} onClear={()=>setResult(null)}/>}
+      {mode==="lookup"&&result?.type==="part"&&<LookupResult lps={lps} actions={actions} onOpenLabels={onOpenLabels} replenByPart={replenByPart} result={result} parts={parts} suppliers={suppliers} onClear={()=>setResult(null)}/>}
 
       {mode==="receive"&&!result&&<div style={{display:"flex",flexDirection:"column",gap:12}}>
         <CameraScanner onScan={handleScan} onClose={reset} hint="Point at the part barcode to receive stock"/>
@@ -1795,7 +1818,174 @@ function ScanTab({ parts, suppliers, lps, mfgBarcodes, actions, replenByPart, pu
 }
 
 // ─── Parts Tab ────────────────────────────────────────────────────────────────
-function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, replenByPart }) {
+// ─── Bin location moves ───────────────────────────────────────────────────────
+// A part has one home location (R#-S#-B## or FL-##). Moving it is two steps:
+// pull it from the bin → "Move pending" (set aside, location cleared) → place it in
+// a new bin, put it back, or make it inactive. "Place now" does both steps at once.
+const LOC_RE=/^(R\d+-S[1-6]-B\d{2}|FL-\d{2})$/;
+const BASE_RACKS=["R1","R2","R3"];   // add "R4" here when the 4th rack arrives
+const RACK_NAMES={R1:"Rack 1 · Common",R2:"Rack 2 · Ton / Double Ton",R3:"Rack 3 · 150",FL:"Floor"};
+const isMovePending=p=>!!p?.move_pending_at;
+const locText=p=>p?.location||(isMovePending(p)?"⏳ Move pending":"—");
+function openPicksFor(partId,lps){
+  return (lps||[]).filter(l=>lpIsPrep(l.status)&&(l.items||[]).some(i=>i.partId===partId&&i.source!=="direct"&&(i.picked||0)<i.qty));
+}
+function MovePendingNote({ p }){
+  if(!isMovePending(p)) return null;
+  const d=new Date(p.move_pending_at);
+  return <div style={{display:"flex",gap:8,alignItems:"flex-start",padding:"10px 14px",borderRadius:7,background:C.warnBg,border:`1.5px solid ${C.warnBdr}`,color:C.warnText,fontSize:13}}>
+    <span style={{fontSize:16}}>⏳</span>
+    <span><b>Move pending</b>: pulled{p.move_from?<> from <code>{p.move_from}</code></>:""} and set aside {d.toLocaleDateString()}{p.move_pending_by?` by ${p.move_pending_by}`:""}. Place it in a new bin or make it inactive.</span>
+  </div>;
+}
+
+function LocationPicker({ value, onChange, parts, selfId }){
+  const racks=useMemo(()=>{
+    const s=new Set(BASE_RACKS);
+    parts.forEach(p=>{ const m=/^(R\d+)-/.exec(p.location||""); if(m) s.add(m[1]); });
+    return [...s].sort((a,b)=>+a.slice(1)-+b.slice(1));
+  },[parts]);
+  const m=/^(R\d+)-(S\d)-(B\d{2})$/.exec(value||"")||[];
+  const fl=/^FL-(\d{2})$/.exec(value||"");
+  const [rack,setRack]=useState(fl?"FL":(m[1]||""));
+  const [shelf,setShelf]=useState(m[2]||"");
+  const [bin,setBin]=useState(m[3]||"");
+  const [spot,setSpot]=useState(fl?`FL-${fl[1]}`:"");
+  const emit=(r,s,b,f)=>onChange(r==="FL"?(f||""):(r&&s&&b?`${r}-${s}-${b}`:""));
+  const occupants=value?parts.filter(p=>p.id!==selfId&&p.location===value):[];
+  const pick={...inputStyle,width:"100%",padding:"9px 8px",fontSize:15,minHeight:44};
+  return <div style={{display:"grid",gap:10}}>
+    <div style={{display:"grid",gridTemplateColumns:rack==="FL"?"1fr 1fr":"1.4fr 1fr 1fr",gap:8}}>
+      <Field label="Rack"><select value={rack} style={pick} onChange={e=>{ const r=e.target.value; setRack(r); emit(r,shelf,bin,spot); }}>
+        <option value="">Choose…</option>
+        {racks.map(r=><option key={r} value={r}>{RACK_NAMES[r]||`Rack ${r.slice(1)}`}</option>)}
+        <option value="FL">Floor</option>
+      </select></Field>
+      {rack==="FL"
+        ? <Field label="Floor spot"><select value={spot} style={pick} onChange={e=>{ setSpot(e.target.value); emit("FL","","",e.target.value); }}>
+            <option value="">Choose…</option>
+            {Array.from({length:20},(_,i)=>`FL-${String(i+1).padStart(2,"0")}`).map(f=><option key={f} value={f}>{f}</option>)}
+          </select></Field>
+        : <>
+          <Field label="Shelf"><select value={shelf} style={pick} onChange={e=>{ setShelf(e.target.value); emit(rack,e.target.value,bin,spot); }}>
+            <option value="">—</option>
+            {["S1","S2","S3","S4","S5","S6"].map(s=><option key={s} value={s}>{s}{s==="S1"?" (top)":s==="S6"?" (bottom)":""}</option>)}
+          </select></Field>
+          <Field label="Bin"><select value={bin} style={pick} onChange={e=>{ setBin(e.target.value); emit(rack,shelf,e.target.value,spot); }}>
+            <option value="">—</option>
+            {["B01","B02","B03","B04","B05","B06"].map(b=><option key={b} value={b}>{b}</option>)}
+          </select></Field>
+        </>}
+    </div>
+    {value&&<div style={{fontSize:13,color:C.textMid}}>New location: <code style={{fontSize:15,fontWeight:800,color:C.navy}}>{value}</code></div>}
+    {occupants.length>0&&<div style={{padding:"10px 14px",borderRadius:7,background:C.warnBg,border:`1px solid ${C.warnBdr}`,color:C.warnText,fontSize:13}}>
+      Already in <code>{value}</code>: {occupants.map(p=><div key={p.id} style={{marginTop:3}}><code>{p.id}</code> {p.description}</div>)}
+      <div style={{fontSize:11,marginTop:4}}>Sharing a bin is OK. Make sure it's on purpose.</div>
+    </div>}
+  </div>;
+}
+
+function MovePartModal({ part, parts, lps, actions, onClose, onOpenLabels }){
+  const live=parts.find(p=>p.id===part.id)||part;
+  const pending=isMovePending(live);
+  const [to,setTo]=useState("");
+  const [count,setCount]=useState("");
+  const [busy,setBusy]=useState(false);
+  const [err,setErr]=useState("");
+  const [done,setDone]=useState(null);   // {text, placed}
+  const picks=openPicksFor(live.id,lps);
+  const from=live.location||live.move_from||"";
+  const validTo=LOC_RE.test(to)&&to!==live.location;
+
+  async function run(fn,doneState){
+    setBusy(true); setErr("");
+    try{ await fn(); setDone(doneState); }catch(e){ setErr(e.message||String(e)); }
+    setBusy(false);
+  }
+  async function countIfNeeded(){
+    if(count==="") return;
+    const n=Math.round(+count);
+    if(!Number.isFinite(n)||n<0) throw new Error("Enter a valid count, or leave it blank.");
+    if(n!==(+live.stock||0)) await actions.countStock(live.id,n,{reason:"Move count",note:`Counted while moving from ${from||"—"}`});
+  }
+  const place=()=>run(async()=>{ await countIfNeeded(); await actions.movePart(live.id,{to}); },{placed:true,text:`${live.id} is now in ${to}.`});
+  const setAside=()=>run(async()=>{ await countIfNeeded(); await actions.movePart(live.id,{pending:true}); },{placed:false,text:`${live.id} is set aside as Move pending. Its bin label${from?` (${from})`:""} is no longer valid — take it off the bin.`});
+  const putBack=()=>run(()=>actions.movePart(live.id,{to:live.move_from}),{placed:true,text:`${live.id} is back in ${live.move_from}.`});
+  async function makeInactive(){
+    const r=window.prompt("Reason for marking this part inactive:","Obsolete per TGO"); if(r===null) return;
+    await run(()=>actions.movePart(live.id,{inactiveReason:r.trim()||"Inactive"}),{placed:false,text:`${live.id} is now inactive and off the Move pending list.`});
+  }
+
+  const box={background:C.offWhite,border:`1px solid ${C.border}`,borderRadius:7,padding:14};
+  return <Modal title={`📍 Move ${live.id}`} width={540} onClose={()=>!busy&&onClose()}>
+    {done?<div style={{display:"grid",gap:14}}>
+      <div style={{padding:"12px 14px",borderRadius:7,background:C.greenBg,border:`1px solid ${C.greenBdr}`,color:C.greenText,fontSize:14,fontWeight:600}}>✅ {done.text}</div>
+      {done.placed&&<div style={{fontSize:13,color:C.textMid}}>Its bin label is flagged for reprint. Print it, put it on the new bin and throw away the old label.</div>}
+      <div style={{display:"flex",gap:8,justifyContent:"flex-end",flexWrap:"wrap"}}>
+        {done.placed&&onOpenLabels&&<Btn variant="outline" onClick={()=>{ onClose(); onOpenLabels(); }}>🖨️ Go to Labels</Btn>}
+        <Btn variant="navy" onClick={onClose}>Done</Btn>
+      </div>
+    </div>
+    :<div style={{display:"grid",gap:14}}>
+      <div>
+        <div style={{fontWeight:800,fontSize:15,color:C.navy}}>{live.description}</div>
+        <div style={{fontSize:13,color:C.textMid,marginTop:4}}>On hand: <b>{live.stock??0} {live.uom||"EA"}</b>{!pending&&<> · Now in <code style={{fontWeight:700,color:C.navy}}>{live.location||"no location"}</code></>}</div>
+      </div>
+      <MovePendingNote p={live}/>
+      {picks.length>0&&<div style={{padding:"10px 14px",borderRadius:7,background:C.redLight,border:`1px solid ${C.redBorder}`,color:C.red,fontSize:13}}>
+        ⚠ This part is still to be picked on {picks.map(l=>l.id).join(", ")}. Printed pick lists show the old bin — reprint them after the move.
+      </div>}
+      {!pending&&<div style={box}>
+        <Field label={`Count while you're there (optional) — app shows ${live.stock??0}`}>
+          <input type="number" inputMode="numeric" min="0" value={count} onChange={e=>setCount(e.target.value)} placeholder="Leave blank to skip" style={{...inputStyle,width:"100%",fontSize:16}}/>
+        </Field>
+        {count!==""&&+count!==(+live.stock||0)&&<div style={{fontSize:12,color:C.warnText,marginTop:6}}>Stock will be adjusted {live.stock??0} → {Math.round(+count)} (reason: Move count).</div>}
+      </div>}
+      <div style={box}>
+        <div style={{fontSize:12,fontWeight:800,color:C.navy,textTransform:"uppercase",letterSpacing:.6,marginBottom:10}}>{pending?"Place in":"New location"}</div>
+        <LocationPicker value={to} onChange={setTo} parts={parts} selfId={live.id}/>
+        {to&&to===live.location&&<div style={{fontSize:12,color:C.textLight,marginTop:6}}>That's where it is now.</div>}
+      </div>
+      {err&&<div style={{padding:"10px 14px",borderRadius:7,background:C.redLight,border:`1px solid ${C.redBorder}`,color:C.red,fontSize:13}}>⚠ {err}</div>}
+      <div style={{display:"flex",gap:8,flexWrap:"wrap",justifyContent:"flex-end"}}>
+        {pending
+          ? <>
+            <Btn variant="danger" onClick={makeInactive} disabled={busy}>Make inactive</Btn>
+            {live.move_from&&<Btn variant="outline" onClick={putBack} disabled={busy}>↩ Put back in {live.move_from}</Btn>}
+            <Btn variant="navy" onClick={place} disabled={busy||!validTo}>{busy?"Saving…":"📍 Place here"}</Btn>
+          </>
+          : <>
+            <Btn variant="outline" onClick={setAside} disabled={busy}>⏳ Pull &amp; set aside</Btn>
+            <Btn variant="navy" onClick={place} disabled={busy||!validTo}>{busy?"Saving…":"📍 Place now"}</Btn>
+          </>}
+      </div>
+      {!pending&&<div style={{fontSize:12,color:C.textLight}}>
+        <b>Place now</b> when the new spot is ready. <b>Pull &amp; set aside</b> when it isn't yet — the part shows as Move pending until it's placed or made inactive.
+      </div>}
+    </div>}
+  </Modal>;
+}
+
+// Parts waiting to be placed — shown at the top of Parts Catalog and on Scan.
+function MovePendingList({ parts, onOpen }){
+  const list=parts.filter(p=>isMovePending(p)&&isActive(p)).sort((a,b)=>String(a.move_pending_at).localeCompare(String(b.move_pending_at)));
+  if(!list.length) return null;
+  return <div style={{background:C.warnBg,border:`1.5px solid ${C.warnBdr}`,borderRadius:8,padding:14,marginBottom:16}}>
+    <div style={{fontSize:13,fontWeight:800,color:C.warnText,marginBottom:8}}>⏳ Move pending ({list.length}) — set aside, waiting for a new bin</div>
+    <div style={{display:"grid",gap:6}}>
+      {list.map(p=><div key={p.id} style={{display:"flex",alignItems:"center",gap:10,background:C.white,border:`1px solid ${C.border}`,borderRadius:6,padding:"8px 10px"}}>
+        <div style={{flex:1,minWidth:0}}>
+          <div style={{fontSize:13,fontWeight:700,color:C.navy}}><code>{p.id}</code> {p.description}</div>
+          <div style={{fontSize:11,color:C.textLight}}>{p.move_from?`was ${p.move_from} · `:""}{p.stock??0} {p.uom||"EA"} · since {new Date(p.move_pending_at).toLocaleDateString()}</div>
+        </div>
+        <Btn variant="navy" onClick={()=>onOpen(p)} style={{padding:"6px 12px",fontSize:12,flexShrink:0}}>📍 Place</Btn>
+      </div>)}
+    </div>
+  </div>;
+}
+
+function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, replenByPart, lps, onOpenLabels }) {
+  const [movePartOf,setMovePartOf]=useState(null);
   const [search,setSearch]=useState("");
   const [filter,setFilter]=useState("All");
   const [showAdd,setShowAdd]=useState(false);
@@ -1818,6 +2008,8 @@ function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, reple
       <Btn variant="outline" onClick={()=>setShowImport(true)}>📂 Import CSV</Btn>
       <Btn onClick={()=>setShowAdd(true)}>+ Add Part</Btn>
     </div>
+    <MovePendingList parts={parts} onOpen={p=>setMovePartOf(p)}/>
+    {movePartOf&&<MovePartModal part={movePartOf} parts={parts} lps={lps} actions={actions} onClose={()=>setMovePartOf(null)} onOpenLabels={onOpenLabels}/>}
     <div style={{display:"grid",gap:10}}>
       {filtered.map(p=>(
         <div key={p.id} onClick={()=>setViewPart(p)} style={{background:C.white,border:`1.5px solid ${C.border}`,borderRadius:7,padding:"14px 18px",display:"flex",alignItems:"center",gap:16,cursor:"pointer",transition:"border-color .15s"}}
@@ -1834,7 +2026,7 @@ function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, reple
             <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:4}}><span style={{fontFamily:"monospace",fontSize:12,fontWeight:700,color:C.amber}}>{p.id}</span><InactiveTag p={p}/><LegacyNote p={p}/></div>
             <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
               <Badge color="navy">{p.category}</Badge>
-              <span style={{fontSize:12,color:C.textLight}}>📍 {p.location||"—"}</span>
+              <span style={{fontSize:12,color:isMovePending(p)?C.warnText:C.textLight,fontWeight:isMovePending(p)?700:400}}>📍 {locText(p)}</span>
               <span style={{fontSize:12,color:C.textLight}}>{p.suppliers?.length||0} supplier{p.suppliers?.length!==1?"s":""}</span>
             </div>
           </div>
@@ -1869,12 +2061,13 @@ function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, reple
         </div>
       </div>
     </Modal>}
-    {viewPart&&<PartDetailModal replenByPart={replenByPart} part={viewPart} suppliers={suppliers} parts={parts} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions} onClose={()=>setViewPart(null)}/>}
+    {viewPart&&<PartDetailModal lps={lps} onOpenLabels={onOpenLabels} replenByPart={replenByPart} part={viewPart} suppliers={suppliers} parts={parts} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions} onClose={()=>setViewPart(null)}/>}
     {showImport&&<CsvImportModal type="parts" actions={actions} existingRecords={parts} onClose={()=>setShowImport(false)}/>}
   </div>;
 }
 
-function PartDetailModal({ part, suppliers, parts, mfgBarcodes, supplierStock, actions, onClose, replenByPart }) {
+function PartDetailModal({ part, suppliers, parts, mfgBarcodes, supplierStock, actions, onClose, replenByPart, lps, onOpenLabels }) {
+  const [moving,setMoving]=useState(false);
   const live=parts.find(x=>x.id===part.id)||part;
   const partMfgBarcodes=mfgBarcodes.filter(m=>m.part_id===live.id);
   const partSupplierStock=supplierStock.filter(s=>s.part_id===live.id);
@@ -1984,9 +2177,12 @@ function PartDetailModal({ part, suppliers, parts, mfgBarcodes, supplierStock, a
           else { if(!window.confirm("Make this part active again?")) return; setSaving(true); await actions.setPartActive(live.id,true); setSaving(false); }
         }}>{isActive(live)?"Mark inactive":"Make active"}</Btn>
       </div>
+      <MovePendingNote p={live}/>
+      {moving&&<MovePartModal part={live} parts={parts} lps={lps} actions={actions} onClose={()=>setMoving(false)} onOpenLabels={()=>{ onClose(); onOpenLabels&&onOpenLabels(); }}/>}
       <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:12}}>
         {[["Description",live.description],["Category",<Badge color="navy">{live.category}</Badge>],
-          ["Location",<span style={{fontFamily:"monospace",fontSize:14,color:C.navy}}>{live.location||"—"}</span>],["UOM",live.uom]]
+          ["Location",<span style={{display:"inline-flex",alignItems:"center",gap:8,flexWrap:"wrap"}}><span style={{fontFamily:"monospace",fontSize:14,color:isMovePending(live)?C.warnText:C.navy}}>{locText(live)}</span>
+            {isActive(live)&&<Btn variant="outline" onClick={()=>setMoving(true)} style={{padding:"4px 10px",fontSize:11}}>📍 {isMovePending(live)?"Place":"Move"}</Btn>}</span>],["UOM",live.uom]]
           .map(([l,v])=><div key={l}><div style={{fontSize:11,color:C.textLight,textTransform:"uppercase",letterSpacing:.6,marginBottom:4}}>{l}</div><div style={{fontSize:14,fontWeight:600,color:C.textDark}}>{v}</div></div>)}
       </div>
       <div style={{background:C.offWhite,borderRadius:7,padding:16,border:`1px solid ${C.border}`}}>
@@ -2210,7 +2406,7 @@ function CsvImportModal({ type, actions, existingRecords, onClose }) {
         } else if (type === "parts") {
           const form = {...row, minStock: row.min_stock};
           if (row._action === "update") {
-            await _sb.from("parts").update({description:row.description,category:row.category,uom:row.uom,stock:+row.stock||0,min_stock:+row.min_stock||0,location:row.location}).eq("id",row.id);
+            await _sb.from("parts").update({description:row.description,category:row.category,uom:row.uom,stock:+row.stock||0,min_stock:+row.min_stock||0,location:row.location,...(String(row.location||"").trim()?{move_from:null,move_pending_at:null,move_pending_by:null}:{})}).eq("id",row.id);
             await logAudit("part_edit","part",row.id,{source:"csv_import"});
           } else {
             const nm=/^CT-(\w+)$/i.exec(row.id||""); const isNew=!!nm&&String(row.legacy_part_no||"")!==nm[1]; // CT-<same as old no.> = new number still pending
@@ -2499,7 +2695,7 @@ function InventoryTab({ parts:allParts, suppliers, replen, onOpenReplenishment }
             <div style={{minWidth:0,flex:1}}>
               <div style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}><span style={{fontFamily:"monospace",fontSize:12,fontWeight:700,color:C.amber}}>{p.id}</span><Badge color={st.color}>{st.label}</Badge></div>
               <div style={{fontWeight:700,fontSize:14,color:C.navy,marginTop:2}}>{p.description}</div>
-              <div style={{fontSize:11,color:C.textLight,marginTop:2}}>📍 {p.location||"—"} · {p.category}{+p.minStock>0?` · min ${p.minStock}`:""}</div>
+              <div style={{fontSize:11,color:C.textLight,marginTop:2}}>📍 {locText(p)} · {p.category}{+p.minStock>0?` · min ${p.minStock}`:""}</div>
             </div>
             <div style={{display:"flex",gap:10}}>
               {num(p.stock??0,`${p.uom||"EA"} on hand`,!(p.stock>0)?C.red:C.navy)}
@@ -2738,7 +2934,7 @@ async function printLicensePlate({ lp, items, parts, customer, packingSlipTypes=
       <td class="qty">${esc(it.qty)}<div class="uom">${esc(p?.uom||"EA")}</div>${short}</td>
       <td class="pn"><b>${esc(it.partId)}</b>${p?.legacy_part_no?`<div class="old">Old #${esc(p.legacy_part_no)}</div>`:""}</td>
       <td class="desc">${esc(p?.description||it.description||"—")}</td>
-      <td class="bin">${esc(p?.location||"")}</td>
+      <td class="bin">${esc(p?.location||(isMovePending(p)?"MOVE PENDING":""))}</td>
       <td class="bcc lbc">${bcSvg(it.partId,"line")}</td>
       <td class="ph">${p?.image_url?`<img src="${esc(p.image_url)}" alt="">`:""}</td>
     </tr>`;
@@ -4532,7 +4728,8 @@ function MainApp({ user, onSignOut }) {
   lastTabRef.current[section.id]=tab;
   const lpProblems=lps.filter(l=>l.status!=="Cancelled"&&(l.items||[]).some(i=>i.issue&&!i.issue.resolved_at)).length;
   const queuedLabels=(labelQueue||[]).reduce((n,r)=>n+(+r.qty||0),0);   // item labels waiting in the print queue
-  const tabBadge={replenish:alerts?{n:alerts,bg:C.amber,fg:C.navy}:null, lp:lpProblems?{n:lpProblems,bg:C.red,fg:"#fff"}:null,
+  const movesPending=parts.filter(p=>isMovePending(p)&&isActive(p)).length;   // set aside, waiting for a new bin
+  const tabBadge={parts:movesPending?{n:movesPending,bg:C.amber,fg:C.navy}:null,replenish:alerts?{n:alerts,bg:C.amber,fg:C.navy}:null, lp:lpProblems?{n:lpProblems,bg:C.red,fg:"#fff"}:null,
     binlabels:queuedLabels?{n:queuedLabels,bg:C.navy,fg:"#fff"}:null};
   const sectionBadge=s=>{ const b=s.tabs.map(t=>tabBadge[t]).filter(Boolean); return b.length?{n:b.reduce((a,x)=>a+x.n,0),bg:b.some(x=>x.bg===C.red)?C.red:C.amber,fg:b.some(x=>x.bg===C.red)?"#fff":C.navy}:null; };
   const pill=b=>b?<span style={{background:b.bg,color:b.fg,borderRadius:10,padding:"1px 6px",fontSize:10,fontWeight:800,lineHeight:"14px"}}>{b.n}</span>:null;
@@ -4600,8 +4797,8 @@ function MainApp({ user, onSignOut }) {
         </div>}
         {error&&<div style={{background:C.redLight,border:`1px solid ${C.redBorder}`,borderRadius:8,padding:"14px 18px",marginBottom:16,color:C.red,fontSize:13}}>❌ {error}</div>}
         {loading?<Spinner text="Loading from Supabase…"/>
-          :tab==="scan"?<ScanTab purchaseOrders={purchaseOrders} poLines={poLines} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} lps={lps} mfgBarcodes={mfgBarcodes} actions={actions}/>
-          :tab==="parts"?<PartsTab replenByPart={replen.byPart} parts={parts} suppliers={suppliers} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions}/>
+          :tab==="scan"?<ScanTab onOpenLabels={()=>setTab("binlabels")} purchaseOrders={purchaseOrders} poLines={poLines} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} lps={lps} mfgBarcodes={mfgBarcodes} actions={actions}/>
+          :tab==="parts"?<PartsTab lps={lps} onOpenLabels={()=>setTab("binlabels")} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions}/>
           :tab==="suppliers"?<SuppliersTab suppliers={suppliers} parts={parts} actions={actions}/>
           :tab==="customers"?<CustomersTab customers={customers} lps={lps} actions={actions}/>
           :tab==="inventory"?<InventoryTab parts={parts} suppliers={suppliers} replen={replen} onOpenReplenishment={()=>setTab("replenish")}/>
@@ -4954,7 +5151,7 @@ function AuditLogTab() {
     kit_add:"Kit Added",kit_edit:"Kit Edited",kit_delete:"Kit Deleted",kit_line_save:"Kit Line",kit_line_delete:"Kit Line Removed",
     list_type_edit:"Pick Time Changed",packing_list_load:"Packing List Loaded",packing_list_delete:"Packing List Removed",procurement_save:"Procurement Settings",
     po_create:"PO Created",po_status:"PO Status",po_edit:"PO Edited",po_delete:"PO Deleted",
-    user_invite:"User Invited",user_update:"User Edited",user_deactivate:"User Deactivated",user_reactivate:"User Reactivated",user_remove:"User Removed",
+    part_move:"Part Moved",part_move_out:"Move Pending",part_move_in:"Part Placed",user_invite:"User Invited",user_update:"User Edited",user_deactivate:"User Deactivated",user_reactivate:"User Reactivated",user_remove:"User Removed",
   };
   const actionColors={
     stock_adjust:"green",part_add:"blue",supplier_add:"blue",supplier_link:"navy",
@@ -4964,7 +5161,7 @@ function AuditLogTab() {
     vessel_model_add:"blue",vessel_model_edit:"blue",vessel_model_delete:"red",control_line_save:"navy",control_line_delete:"red",
     kit_add:"blue",kit_edit:"blue",kit_delete:"red",kit_line_save:"navy",kit_line_delete:"red",
     list_type_edit:"amber",procurement_save:"amber",po_create:"green",po_status:"amber",po_edit:"navy",po_delete:"red",
-    user_invite:"blue",user_update:"navy",user_deactivate:"red",user_reactivate:"green",user_remove:"red",
+    part_move:"navy",part_move_out:"amber",part_move_in:"green",user_invite:"blue",user_update:"navy",user_deactivate:"red",user_reactivate:"green",user_remove:"red",
   };
 
   const users=[...new Set(logs.map(l=>l.user_email))].filter(Boolean);
