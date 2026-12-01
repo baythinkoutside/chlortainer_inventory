@@ -39,18 +39,20 @@ export const LABEL_SIZES = {
     perPage: 10, cols: 2, top: 0.5, left: 0.15625, colGap: 0.1875,
     adjustable: true, defaultCal: { scale: 108.7, dx: 0, dy: -0.15 },
   },
-  // Avery print-to-the-edge 3" × 1½" rectangles (rounded corners), 12 per sheet: 2 columns × 6 rows.
-  // Margins 0.6875" top/bottom and 0.78125" left/right → 0.9375" between columns, 0.125" between rows.
+  // Avery print-to-the-edge 3" × 1½" rectangles (rounded corners), 12 per sheet. The labels stand upright
+  // on the sheet (1½" wide × 3" tall): 4 columns × 3 rows, margins 0.6875" top/bottom and 0.78125"
+  // left/right, 0.3125" between labels both ways. Each 3" × 1½" bin label is printed rotated 90° into its
+  // spot (rotate: true), so it reads correctly once peeled off and stuck on the shelf sideways.
   // The full label (photo, part #, description, QR + barcode) is scaled down; the description is cut to 2 lines.
   "avery3x15": {
     name: 'Letter sheet, 3" × 1½", 12 per sheet — Avery print-to-the-edge rectangle (photo, QR, barcode)',
     w: 3, h: 1.5, mode: "sheet", full: true, k: 0.85, descLines: 2,
-    perPage: 12, cols: 2, top: 0.6875, left: 0.78125, colGap: 0.9375, rowGap: 0.125,
+    perPage: 12, cols: 4, top: 0.6875, left: 0.78125, colGap: 0.3125, rowGap: 0.3125, rotate: true,
   },
   "avery3x15adj": {
     name: 'Letter sheet, 3" × 1½", 12 per sheet — Avery print-to-the-edge rectangle — ADJUSTED for printer scaling',
     w: 3, h: 1.5, mode: "sheet", full: true, k: 0.85, descLines: 2,
-    perPage: 12, cols: 2, top: 0.6875, left: 0.78125, colGap: 0.9375, rowGap: 0.125,
+    perPage: 12, cols: 4, top: 0.6875, left: 0.78125, colGap: 0.3125, rowGap: 0.3125, rotate: true,
     adjustable: true, defaultCal: { scale: 108.7, dx: 0, dy: -0.15 },
   },
   // ── Item (SKU) labels: stuck on the part or its bag ──
@@ -174,6 +176,8 @@ function labelHtml(p, size, opts) {
 // or placed at fixed positions on Letter sheets (Avery). Shared by bin, item and LP labels.
 function pageDoc(labels, size, skipN, title, labelCss, autoPrint) {
   const W = size.w, H = size.h;
+  // Footprint of one label on the sheet: rotated labels stand upright (h wide × w tall).
+  const CW = size.rotate ? H : W, CH = size.rotate ? W : H;
   let body, pageCss;
   if (size.mode === "sheet") {
     const skip = Math.max(0, Math.min(size.perPage - 1, +skipN || 0));
@@ -184,19 +188,20 @@ function pageDoc(labels, size, skipN, title, labelCss, autoPrint) {
     // so phones, tablets and desktops all paginate the same way: perPage labels per sheet.
     const ruler = size.test ? (() => {
       // Ruler down the gap between the first two columns: ticks every 1/2", numbered every inch (1–10).
-      const x = size.left + W + size.colGap / 2 - 0.09;
+      const x = size.left + CW + size.colGap / 2 - 0.09;
       let t = "";
       for (let i = 2; i <= 20; i++) t += `<i style="top:${i / 2}in;width:${i % 2 ? 0.1 : 0.18}in">${i % 2 ? "" : `<b>${i / 2}</b>`}</i>`;
       return `<div class="ruler" style="left:${x.toFixed(4)}in;top:0;height:10.5in">${t}</div>`;
     })() : "";
     const [open, close] = size.adjustable ? [`<div class="inner">${ruler}`, "</div>"] : ["", ""];
     body = pages.map((pg) => `<div class="sheet">${open}${pg.map((c, j) => c === null ? "" :
-      `<div class="cell" style="left:${(size.left + (j % size.cols) * (W + size.colGap)).toFixed(4)}in;top:${(size.top + Math.floor(j / size.cols) * (H + (size.rowGap || 0))).toFixed(4)}in">${c}</div>`).join("")}${close}</div>`).join("");
+      `<div class="cell" style="left:${(size.left + (j % size.cols) * (CW + size.colGap)).toFixed(4)}in;top:${(size.top + Math.floor(j / size.cols) * (CH + (size.rowGap || 0))).toFixed(4)}in">${c}</div>`).join("")}${close}</div>`).join("");
     pageCss = `@page{size:letter;margin:0}
       html,body{width:8.5in}
       .sheet{position:relative;width:8.5in;height:10.99in;overflow:hidden;page-break-after:always;break-after:page}
       .sheet:last-child{page-break-after:auto;break-after:auto}
-      .cell{position:absolute}
+      .cell{position:absolute${size.rotate ? `;width:${CW}in;height:${CH}in` : ""}}
+      ${size.rotate ? `.cell>.lbl{position:absolute;left:0;top:0;transform-origin:0 0;transform:translate(${CW}in,0) rotate(90deg)}` : ""}
       ${size.adjustable ? (() => { const c = cleanCal(size.cal, defCal(size));
         return `.ruler{position:absolute;width:.18in;border-left:1px solid #000}
         .ruler i{position:absolute;left:0;width:.18in;border-top:1px solid #000}
