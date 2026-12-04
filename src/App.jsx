@@ -1508,6 +1508,60 @@ function lpPickProgress(items){
   const w=(items||[]).filter(isWarehouseLine);
   return {picked:w.reduce((s,i)=>s+Math.min(i.picked||0,i.qty),0), qty:w.reduce((s,i)=>s+i.qty,0), direct:(items||[]).filter(i=>i.source==="direct"&&!i.checked).length};
 }
+// Can each warehouse line be filled from the shelf?
+// parts.stock already drops as parts are picked, so only the UNPICKED remainder of a line needs stock.
+// Open/Picking outbound LPs reserve stock first-come, first-served (oldest created first, then by LP id),
+// so two open orders never both count the same parts as theirs.
+// Returns { byIdx: Map(lineIdx → {left, onHand, reserved, avail, short, status, reservedBy[]}), summary }.
+//   status: "picked" | "ready" | "partial" | "out"
+function lpAvailability(lp, lps, parts){
+  const byIdx=new Map(); const summary={lines:0,ready:0,partial:0,out:0,picked:0,shortLines:[]};
+  if(!lp) return {byIdx,summary};
+  const stockOf=id=>Math.max(0,+(parts.find(p=>p.id===id)?.stock)||0);
+  const queue=(lps||[]).filter(l=>lpIsPrep(l.status)&&(l.type||"Outbound")==="Outbound")
+    .sort((a,b)=>String(a.created_at||a.createdAt||"").localeCompare(String(b.created_at||b.createdAt||""))||String(a.id).localeCompare(String(b.id)));
+  if(!queue.some(l=>l.id===lp.id)) queue.push(lp);   // e.g. viewing a Pending LP: still show what it would get
+  const claimed=new Map();   // partId → qty already reserved by lines ahead in the queue
+  const claimedBy=new Map(); // partId → [{lpId, qty}]
+  for(const l of queue){
+    const mine=l.id===lp.id;
+    (l.items||[]).forEach((it,idx)=>{
+      if(!isWarehouseLine(it)) return;
+      const left=Math.max(0,(+it.qty||0)-(+it.picked||0));
+      const before=claimed.get(it.partId)||0;
+      if(mine){
+        const onHand=stockOf(it.partId), avail=Math.max(0,onHand-before);
+        const status=left===0?"picked":avail>=left?"ready":avail>0?"partial":"out";
+        const others=(claimedBy.get(it.partId)||[]).filter(x=>x.lpId!==lp.id);
+        byIdx.set(idx,{left,onHand,reserved:before,avail,short:Math.max(0,left-avail),status,reservedBy:others});
+        summary.lines++; summary[status]++;
+        if(status==="partial"||status==="out") summary.shortLines.push({partId:it.partId,idx,left,avail,short:left-avail});
+      }
+      if(left>0){
+        claimed.set(it.partId,before+left);
+        const arr=claimedBy.get(it.partId)||[]; arr.push({lpId:l.id,qty:left}); claimedBy.set(it.partId,arr);
+      }
+    });
+    if(mine) break;   // later LPs don't take stock from this one
+  }
+  return {byIdx,summary};
+}
+// Small one-line stock status for a pick/LP line.
+function StockStatusLine({ a, uom="" }){
+  if(!a||a.status==="picked") return null;
+  const resv=a.reserved>0?` · ${a.reserved} held for ${a.reservedBy.map(x=>x.lpId).join(", ")||"earlier lines"}`:"";
+  if(a.status==="ready") return <div style={{fontSize:11,color:C.greenText,fontWeight:700,fontFamily:"sans-serif"}}>✓ In stock: {a.avail} free{resv}</div>;
+  if(a.status==="partial") return <div style={{fontSize:11,color:C.warnText,fontWeight:700,fontFamily:"sans-serif"}}>⚠ Short {a.short} {uom}: only {a.avail} free of {a.onHand} on hand{resv}</div>;
+  return <div style={{fontSize:11,color:C.red,fontWeight:700,fontFamily:"sans-serif"}}>✕ Out: need {a.left}, {a.onHand} on hand{resv}</div>;
+}
+// Card / header summary: "All 8 lines in stock" or "2 of 8 lines short".
+function StockSummary({ summary, compact=false }){
+  const s=summary; const open=s.lines-s.picked;
+  if(!s.lines||open===0) return null;
+  const n=s.partial+s.out;
+  if(n===0) return <span style={{color:C.greenText,fontWeight:700}}>✓ {open===s.lines?`All ${open}`:`${open} remaining`} line{open!==1?"s":""} in stock</span>;
+  return <span style={{color:s.out?C.red:C.warnText,fontWeight:700}}>⚠ {n} of {open} line{open!==1?"s":""} short{compact?"":`: ${s.shortLines.map(x=>`${x.partId} (need ${x.left}, ${x.avail} free)`).join(", ")}`}</span>;
+}
 const binSortKey=l=>{ const s=(l||"").trim().toUpperCase(); return s||"￿"; };   // no location → end of list
 const isTouch=()=>typeof window!=="undefined"&&("ontouchstart" in window);
 
@@ -1590,6 +1644,7 @@ function PickScreen({ lpId, lps, parts, mfgBarcodes, actions, onClose }) {
   const remaining=pickRows.filter(r=>pickedOf(r.it)<r.it.qty);
   const shown=show==="remaining"?remaining:pickRows;
   const canPick=lpIsPrep(lp.status)&&(lp.type||"Outbound")==="Outbound";
+  const avail=lpAvailability({...lp,items},lps,parts);
 
   function feedback(ok,text,tone){
     setMsg({ok,text});
@@ -1682,6 +1737,11 @@ function PickScreen({ lpId, lps, parts, mfgBarcodes, actions, onClose }) {
               {msg&&<div role="status" style={{borderRadius:8,padding:"12px 14px",fontSize:15,fontWeight:700,background:msg.ok?C.greenBg:C.redLight,color:msg.ok?C.greenText:C.red,border:`1.5px solid ${msg.ok?C.greenBdr:C.redBorder}`}}>{msg.ok?"✓ ":"⚠ "}{msg.text}</div>}
             </div>
 
+            {avail.summary.partial+avail.summary.out>0&&<div style={{background:avail.summary.out?C.redLight:C.warnBg,border:`1.5px solid ${avail.summary.out?C.redBorder:C.warnBdr}`,borderRadius:10,padding:"10px 12px",fontSize:13}}>
+              <StockSummary summary={avail.summary}/>
+              <div style={{fontSize:11,color:C.textMid,marginTop:4}}>Pick what's on the shelf. Short lines can ship short or wait for a PO (Purchasing tab).</div>
+            </div>}
+
             {/* Filter */}
             <div style={{display:"flex",gap:8}}>
               {[["remaining",`Remaining (${remaining.length})`],["all",`All lines (${pickRows.length})`]].map(([k,l])=>
@@ -1713,7 +1773,7 @@ function PickScreen({ lpId, lps, parts, mfgBarcodes, actions, onClose }) {
                 <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
                   <div style={{flex:"1 1 90px",fontFamily:"monospace",fontSize:22,fontWeight:800,color:done?C.greenText:C.navy}}>
                     {pickedOf(it)}<span style={{fontSize:14,color:C.textLight}}> / {it.qty} {p?.uom||""}</span>
-                    {p&&!done&&(p.stock||0)<left&&<div style={{fontSize:11,color:C.red,fontFamily:"sans-serif",fontWeight:700}}>Only {p.stock||0} in stock</div>}
+                    {!done&&<StockStatusLine a={avail.byIdx.get(idx)} uom={p?.uom||""}/>}
                   </div>
                   <button disabled={busy||pickedOf(it)<=0} onClick={()=>doUndo(it.partId,idx)} style={bigBtn({opacity:pickedOf(it)<=0?.4:1})}>↩ Undo</button>
                   <button disabled={busy||done} onClick={()=>doPick(it.partId,1,idx)} style={bigBtn({opacity:done?.4:1})}>+1</button>
@@ -2883,6 +2943,7 @@ function LicensePlatesTab({ fabricators, lps, parts, customers, packingSlipTypes
         const outbound=(lp.type||"Outbound")==="Outbound";
         const checked=(lp.items||[]).filter(i=>i.checked).length; const hasChecklist=(lp.items||[]).some(i=>i.list||i.source);
         const done=pr.qty>0&&pr.picked>=pr.qty;
+        const stockChk=outbound&&lpIsPrep(lp.status)&&!done?lpAvailability(lp,lps,parts).summary:null;
         const created=String(lp.createdAt||lp.created_at||"").slice(0,10);
         return <div key={lp.id} onClick={()=>setViewLp(lp)} style={{background:C.white,border:`1.5px solid ${issues?C.redBorder:C.border}`,borderRadius:7,padding:"12px 16px",cursor:"pointer",transition:"border-color .15s",display:"grid",gap:8}}
           onMouseEnter={e=>{e.currentTarget.style.borderColor=C.amber;}} onMouseLeave={e=>{e.currentTarget.style.borderColor=issues?C.redBorder:C.border;}}>
@@ -2915,13 +2976,14 @@ function LicensePlatesTab({ fabricators, lps, parts, customers, packingSlipTypes
               <span>{pr.direct>0&&<span style={{color:C.amber,fontWeight:700}}>🚚 {pr.direct} direct-ship open</span>}{hasChecklist&&<span style={{marginLeft:pr.direct?10:0}}>☑ {checked}/{(lp.items||[]).length} checked</span>}</span>
             </div>
             <div style={{background:C.border,height:6,borderRadius:3,overflow:"hidden"}}><div style={{height:"100%",width:`${pr.picked/pr.qty*100}%`,background:done?C.greenText:C.amber}}/></div>
+            {stockChk&&<div style={{fontSize:12,marginTop:6,overflowWrap:"anywhere"}}><StockSummary summary={stockChk}/></div>}
           </div>}
         </div>;
       })}
       {shown.length===0&&<div style={{textAlign:"center",padding:48,color:C.textLight}}>{lps.length===0?"No license plates yet. Create one from an order.":"No license plates match."}</div>}
     </div>
     {showCreate&&<CreateLpModal parts={parts} customers={customers} packingSlipTypes={packingSlipTypes} actions={actions} onClose={()=>setShowCreate(false)}/>}
-    {viewLp&&lps.find(l=>l.id===viewLp.id)&&<LpDetailModal fabricators={fabricators} lp={lps.find(l=>l.id===viewLp.id)} parts={parts} customers={customers} packingSlipTypes={packingSlipTypes} mfgBarcodes={mfgBarcodes||[]} actions={actions}
+    {viewLp&&lps.find(l=>l.id===viewLp.id)&&<LpDetailModal fabricators={fabricators} lp={lps.find(l=>l.id===viewLp.id)} lps={lps} parts={parts} customers={customers} packingSlipTypes={packingSlipTypes} mfgBarcodes={mfgBarcodes||[]} actions={actions}
       onClose={()=>setViewLp(null)} onStartPick={id=>{setViewLp(null);setPickId(id);}} onOpenOrder={onOpenOrder}/>}
     {pickId&&<PickScreen lpId={pickId} lps={lps} parts={parts} mfgBarcodes={mfgBarcodes||[]} actions={actions} onClose={()=>setPickId(null)}/>}
   </div>;
@@ -3189,7 +3251,7 @@ document.getElementById("opBc").onchange=function(e){ document.body.classList.to
   w.document.close();
 }
 
-function LpDetailModal({ fabricators, lp, parts, customers, packingSlipTypes, mfgBarcodes, actions, onClose, onStartPick, onOpenOrder }) {
+function LpDetailModal({ fabricators, lp, lps=[], parts, customers, packingSlipTypes, mfgBarcodes, actions, onClose, onStartPick, onOpenOrder }) {
   // Every change saves as soon as it is made (text fields when you leave the box,
   // quantities ~0.7 s after the last change). Status changes use the buttons at the top.
   const [status,setStatus]=useState(lp.status);
@@ -3257,6 +3319,7 @@ function LpDetailModal({ fabricators, lp, parts, customers, packingSlipTypes, mf
   const pickedOf=it=>it.picked||0;
   const isDirect=it=>it.source==="direct";
   const shortLines=items.filter(it=>!isDirect(it)&&pickedOf(it)<it.qty);
+  const stockAvail=canPick?lpAvailability({...lp,items},lps,parts):null;
   const directOpen=items.filter(it=>isDirect(it)&&!it.checked);
   const checkedCount=items.filter(it=>it.checked).length;
   const hasChecklist=items.some(it=>it.list||it.source);
@@ -3534,6 +3597,9 @@ function LpDetailModal({ fabricators, lp, parts, customers, packingSlipTypes, mf
             ⚠ Shipped short — {shortLines.map(it=>`${it.partId} (${it.qty-pickedOf(it)} short)`).join(", ")}
           </div>
         )}
+        {stockAvail&&stockAvail.summary.lines-stockAvail.summary.picked>0&&<div style={{background:stockAvail.summary.out?C.redLight:stockAvail.summary.partial?C.warnBg:C.greenBg,border:`1px solid ${stockAvail.summary.out?C.redBorder:stockAvail.summary.partial?C.warnBdr:C.greenBdr}`,borderRadius:6,padding:"8px 12px",marginBottom:8,fontSize:12}}>
+          <StockSummary summary={stockAvail.summary}/>
+        </div>}
         {items.map((it,i)=>{
           const p=parts.find(x=>x.id===it.partId);
           return (
@@ -3558,6 +3624,7 @@ function LpDetailModal({ fabricators, lp, parts, customers, packingSlipTypes, mf
                     <button onClick={()=>unpick(it.partId,i)} disabled={pickedOf(it)<=0} style={{border:`1px solid ${C.border}`,background:C.white,borderRadius:4,padding:"2px 8px",fontSize:12,cursor:"pointer"}}>↩ Undo</button>
                   </>}
                 </div>}
+                {stockAvail&&<div style={{marginTop:4}}><StockStatusLine a={stockAvail.byIdx.get(i)} uom={p?.uom||""}/></div>}
               </div>
               <div style={{display:"flex",alignItems:"center",gap:6,flexShrink:0,marginLeft:10}}>
                 {isPending&&<>
