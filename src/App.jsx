@@ -1508,6 +1508,106 @@ function lpPickProgress(items){
   const w=(items||[]).filter(isWarehouseLine);
   return {picked:w.reduce((s,i)=>s+Math.min(i.picked||0,i.qty),0), qty:w.reduce((s,i)=>s+i.qty,0), direct:(items||[]).filter(i=>i.source==="direct"&&!i.checked).length};
 }
+// Can each warehouse line be filled in time?
+// parts.stock already drops as parts are picked, so only the UNPICKED remainder of a line needs stock.
+// Open/Picking outbound LPs claim supply in ship-date order (the order's ship_date; an LP with no order or
+// no ship date counts as "ship now" = its created date), ties by created date then LP id. A packing list
+// loaded later with an earlier ship date therefore moves ahead and takes unpicked stock first; parts already
+// picked into another LP are never taken.
+// Supply per part = on hand now, then open supplier POs (Sent / Partially Received) by expected date.
+// A line is "covered" when POs due on/before its ship date make up what the shelf can't.
+// ctx = { orders, purchaseOrders, poLines }  (all optional)
+// Returns { byIdx: Map(lineIdx → line status), summary, shipDate }.
+//   status: "picked" | "ready" | "covered" | "partial" | "out"
+const todayISO=()=>new Date().toISOString().slice(0,10);
+function lpShipDate(lp, orders){
+  const o=lp?.order_id?(orders||[]).find(x=>x.id===lp.order_id):null;
+  return {date:o?.ship_date||null, key:String(o?.ship_date||lp?.created_at||lp?.createdAt||todayISO()).slice(0,10)};
+}
+function lpAvailability(lp, lps, parts, ctx={}){
+  const {orders=[],purchaseOrders=[],poLines=[]}=ctx||{};
+  const byIdx=new Map(); const summary={lines:0,ready:0,covered:0,partial:0,out:0,picked:0,shortLines:[],coveredLines:[]};
+  if(!lp) return {byIdx,summary,shipDate:null};
+  const ship=l=>lpShipDate(l,orders);
+  const queue=(lps||[]).filter(l=>lpIsPrep(l.status)&&(l.type||"Outbound")==="Outbound");
+  if(!queue.some(l=>l.id===lp.id)) queue.push(lp);   // e.g. a Pending LP: still show what it would get
+  queue.sort((a,b)=>ship(a).key.localeCompare(ship(b).key)
+    ||String(a.created_at||a.createdAt||"").localeCompare(String(b.created_at||b.createdAt||""))
+    ||String(a.id).localeCompare(String(b.id)));
+
+  // Supply pools per part
+  const shelf=new Map();   // partId → qty left on the shelf
+  const shelfOf=id=>{ if(!shelf.has(id)) shelf.set(id,Math.max(0,+(parts.find(p=>p.id===id)?.stock)||0)); return shelf.get(id); };
+  const openPo=new Map((purchaseOrders||[]).filter(po=>["Sent","Partially Received"].includes(po.status)).map(po=>[po.id,po]));
+  const incoming=new Map();   // partId → [{poId, date|null, qty}] sorted by date (undated last)
+  for(const l of poLines||[]){
+    const po=openPo.get(l.po_id); if(!po) continue;
+    const q=Math.max(0,(+l.qty||0)-(+l.qty_received||0)); if(!q) continue;
+    const arr=incoming.get(l.part_id)||[]; arr.push({poId:po.id,date:po.expected_date||null,qty:q}); incoming.set(l.part_id,arr);
+  }
+  for(const arr of incoming.values()) arr.sort((x,y)=>(x.date||"9999").localeCompare(y.date||"9999"));
+
+  const heldBy=new Map();   // partId → [lpId] of LPs ahead in line that took shelf stock
+  const myShip=ship(lp);
+  for(const l of queue){
+    const mine=l.id===lp.id; const by=ship(l).key;
+    (l.items||[]).forEach((it,idx)=>{
+      if(!isWarehouseLine(it)) return;
+      const left=Math.max(0,(+it.qty||0)-(+it.picked||0));
+      const onHand=Math.max(0,+(parts.find(p=>p.id===it.partId)?.stock)||0);
+      // 1) shelf
+      const before=shelfOf(it.partId); const fromShelf=Math.min(left,before); shelf.set(it.partId,before-fromShelf);
+      // 2) POs due by this LP's ship date
+      let need=left-fromShelf, fromPo=0; const poUsed=[];
+      for(const r of incoming.get(it.partId)||[]){
+        if(need<=0) break;
+        if(!r.date||r.date>by||r.qty<=0) continue;
+        const t=Math.min(need,r.qty); r.qty-=t; need-=t; fromPo+=t; poUsed.push({poId:r.poId,date:r.date,qty:t});
+      }
+      if(mine){
+        const short=left-fromShelf-fromPo;
+        const later=(incoming.get(it.partId)||[]).filter(r=>r.qty>0&&(!r.date||r.date>by)).map(r=>({poId:r.poId,date:r.date,qty:r.qty}));
+        const status=left===0?"picked":fromShelf>=left?"ready":short<=0?"covered":(fromShelf+fromPo)>0?"partial":"out";
+        byIdx.set(idx,{left,onHand,avail:fromShelf,reserved:Math.max(0,onHand-before),reservedBy:[...new Set(heldBy.get(it.partId)||[])],
+          fromPo,poUsed,short:Math.max(0,short),later,status});
+        summary.lines++; summary[status]++;
+        if(status==="covered") summary.coveredLines.push({partId:it.partId,idx,poUsed});
+        if(status==="partial"||status==="out") summary.shortLines.push({partId:it.partId,idx,left,avail:fromShelf+fromPo,short});
+      }
+      if(fromShelf>0&&!mine){ const a=heldBy.get(it.partId)||[]; a.push(l.id); heldBy.set(it.partId,a); }
+    });
+    if(mine) break;   // LPs shipping later never take supply from this one
+  }
+  return {byIdx,summary,shipDate:myShip.date};
+}
+const fmtShort=d=>d?new Date(d+"T12:00:00").toLocaleDateString(undefined,{month:"short",day:"numeric"}):"";
+// Small one-line stock status for a pick/LP line.
+function StockStatusLine({ a, uom="" }){
+  if(!a||a.status==="picked") return null;
+  const resv=a.reserved>0?` · ${a.reserved} held for ${a.reservedBy.join(", ")||"earlier-shipping orders"}`:"";
+  const pos=a.poUsed.map(x=>`${x.qty} on ${x.poId} due ${fmtShort(x.date)}`).join(", ");
+  const late=a.later.length?` · ${a.later.map(x=>`${x.qty} on ${x.poId}${x.date?` due ${fmtShort(x.date)} (after ship date)`:" (no due date)"}`).join(", ")}`:"";
+  const st={fontSize:11,fontWeight:700,fontFamily:"sans-serif"};
+  if(a.status==="ready") return <div style={{...st,color:C.greenText}}>✓ In stock: {a.avail} free{resv}</div>;
+  if(a.status==="covered") return <div style={{...st,color:"#1F5F99"}}>⏳ {a.avail} on shelf + {pos} — arrives in time{resv}</div>;
+  if(a.status==="partial") return <div style={{...st,color:C.warnText}}>⚠ Short {a.short} {uom}: {a.avail} free of {a.onHand} on hand{pos?` + ${pos}`:""}{resv}{late}</div>;
+  return <div style={{...st,color:C.red}}>✕ Out: need {a.left}, {a.onHand} on hand{resv}{late}</div>;
+}
+// Ship date chip: "Ship Dec 12" / "Ship Dec 3 · past due".
+function ShipDateTag({ date }){
+  if(!date) return <span style={{color:C.textLight}}>No ship date · ship now</span>;
+  const past=date<todayISO();
+  return <span style={{color:past?C.red:C.textMid,fontWeight:past?700:400}}>Ship <strong>{fmtShort(date)}</strong>{past?" · past due":""}</span>;
+}
+// Card / header summary.
+function StockSummary({ summary, compact=false }){
+  const s=summary; const open=s.lines-s.picked;
+  if(!s.lines||open===0) return null;
+  const n=s.partial+s.out;
+  const cov=s.covered?` · ⏳ ${s.covered} waiting on a PO`:"";
+  if(n===0) return <span style={{color:s.covered?"#1F5F99":C.greenText,fontWeight:700}}>✓ {open===s.lines?`All ${open}`:`${open} remaining`} line{open!==1?"s":""} {s.covered?"covered by ship date":"in stock"}{cov}</span>;
+  return <span style={{color:s.out?C.red:C.warnText,fontWeight:700}}>⚠ {n} of {open} line{open!==1?"s":""} short{compact?"":`: ${s.shortLines.map(x=>`${x.partId} (need ${x.left}, ${x.avail} available)`).join(", ")}`}{cov}</span>;
+}
 const binSortKey=l=>{ const s=(l||"").trim().toUpperCase(); return s||"￿"; };   // no location → end of list
 const isTouch=()=>typeof window!=="undefined"&&("ontouchstart" in window);
 
@@ -1553,7 +1653,7 @@ function scanTone(kind){
   });
 }
 
-function PickScreen({ lpId, lps, parts, mfgBarcodes, actions, onClose }) {
+function PickScreen({ lpId, lps, supply, parts, mfgBarcodes, actions, onClose }) {
   const lp=lps.find(l=>l.id===lpId);
   const [sound,setSound]=useState(soundsOn);
   useEffect(()=>{   // phones need a tap before audio can play: unlock on the first touch / key
@@ -1590,6 +1690,7 @@ function PickScreen({ lpId, lps, parts, mfgBarcodes, actions, onClose }) {
   const remaining=pickRows.filter(r=>pickedOf(r.it)<r.it.qty);
   const shown=show==="remaining"?remaining:pickRows;
   const canPick=lpIsPrep(lp.status)&&(lp.type||"Outbound")==="Outbound";
+  const avail=lpAvailability({...lp,items},lps,parts,supply);
 
   function feedback(ok,text,tone){
     setMsg({ok,text});
@@ -1643,6 +1744,7 @@ function PickScreen({ lpId, lps, parts, mfgBarcodes, actions, onClose }) {
             <div style={{fontSize:10,fontWeight:700,color:C.amber,letterSpacing:2,textTransform:"uppercase"}}>Picking</div>
             <div style={{fontFamily:"monospace",fontSize:18,fontWeight:800}}>{lp.id}</div>
             <div style={{fontSize:12,color:"#C9D3DE",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{lp.destination}{lp.po_number?` · PO ${lp.po_number}`:""}</div>
+            {avail.shipDate&&<div style={{fontSize:12,color:avail.shipDate<todayISO()?"#FF9AA8":"#C9D3DE",fontWeight:700}}>Ship {fmtShort(avail.shipDate)}{avail.shipDate<todayISO()?" · past due":""}</div>}
           </div>
           <button onClick={()=>{ const v=!sound; setSound(v); try{ localStorage.setItem(SOUND_PREF,v?"1":"0"); }catch(_){} if(v){ scanAudio(); setTimeout(()=>scanTone("good"),30); } }}
             aria-label={sound?"Scan sounds on":"Scan sounds off"} title={sound?"Scan sounds on (tap to mute)":"Scan sounds off (tap to turn on)"}
@@ -1682,6 +1784,11 @@ function PickScreen({ lpId, lps, parts, mfgBarcodes, actions, onClose }) {
               {msg&&<div role="status" style={{borderRadius:8,padding:"12px 14px",fontSize:15,fontWeight:700,background:msg.ok?C.greenBg:C.redLight,color:msg.ok?C.greenText:C.red,border:`1.5px solid ${msg.ok?C.greenBdr:C.redBorder}`}}>{msg.ok?"✓ ":"⚠ "}{msg.text}</div>}
             </div>
 
+            {avail.summary.partial+avail.summary.out+avail.summary.covered>0&&<div style={{background:avail.summary.out?C.redLight:C.warnBg,border:`1.5px solid ${avail.summary.out?C.redBorder:C.warnBdr}`,borderRadius:10,padding:"10px 12px",fontSize:13}}>
+              <StockSummary summary={avail.summary}/>
+              <div style={{fontSize:11,color:C.textMid,marginTop:4}}>Pick what's on the shelf. {avail.summary.covered?"⏳ lines arrive on a PO before the ship date. ":""}{avail.summary.partial+avail.summary.out?"Short lines can ship short or wait for a PO (Purchasing tab).":""}</div>
+            </div>}
+
             {/* Filter */}
             <div style={{display:"flex",gap:8}}>
               {[["remaining",`Remaining (${remaining.length})`],["all",`All lines (${pickRows.length})`]].map(([k,l])=>
@@ -1713,7 +1820,7 @@ function PickScreen({ lpId, lps, parts, mfgBarcodes, actions, onClose }) {
                 <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
                   <div style={{flex:"1 1 90px",fontFamily:"monospace",fontSize:22,fontWeight:800,color:done?C.greenText:C.navy}}>
                     {pickedOf(it)}<span style={{fontSize:14,color:C.textLight}}> / {it.qty} {p?.uom||""}</span>
-                    {p&&!done&&(p.stock||0)<left&&<div style={{fontSize:11,color:C.red,fontFamily:"sans-serif",fontWeight:700}}>Only {p.stock||0} in stock</div>}
+                    {!done&&<StockStatusLine a={avail.byIdx.get(idx)} uom={p?.uom||""}/>}
                   </div>
                   <button disabled={busy||pickedOf(it)<=0} onClick={()=>doUndo(it.partId,idx)} style={bigBtn({opacity:pickedOf(it)<=0?.4:1})}>↩ Undo</button>
                   <button disabled={busy||done} onClick={()=>doPick(it.partId,1,idx)} style={bigBtn({opacity:done?.4:1})}>+1</button>
@@ -1731,7 +1838,7 @@ function PickScreen({ lpId, lps, parts, mfgBarcodes, actions, onClose }) {
   </>);
 }
 
-function ScanTab({ parts, suppliers, lps, mfgBarcodes, actions, replenByPart, purchaseOrders, poLines, onOpenLabels }) {
+function ScanTab({ orders, parts, suppliers, lps, mfgBarcodes, actions, replenByPart, purchaseOrders, poLines, onOpenLabels }) {
   const [mode,setMode]=useState(null);
   const [result,setResult]=useState(null);
   const [notFound,setNotFound]=useState("");
@@ -1919,7 +2026,7 @@ function ScanTab({ parts, suppliers, lps, mfgBarcodes, actions, replenByPart, pu
               </button>; })}
           </div>;
         })()}
-        {pickLpId&&<PickScreen lpId={pickLpId} lps={lps} parts={parts} mfgBarcodes={mfgBarcodes} actions={actions} onClose={()=>setPickLpId(null)}/>}
+        {pickLpId&&<PickScreen lpId={pickLpId} lps={lps} supply={{orders,purchaseOrders,poLines}} parts={parts} mfgBarcodes={mfgBarcodes} actions={actions} onClose={()=>setPickLpId(null)}/>}
       </div>}
     </div>
   );
@@ -2839,7 +2946,7 @@ function InventoryTab({ parts:allParts, suppliers, replen, onOpenReplenishment }
 
 
 // ─── License Plates Tab ───────────────────────────────────────────────────────
-function LicensePlatesTab({ fabricators, lps, parts, customers, packingSlipTypes, mfgBarcodes, actions, focus, onFocusDone, onOpenOrder }) {
+function LicensePlatesTab({ fabricators, lps, supply, parts, customers, packingSlipTypes, mfgBarcodes, actions, focus, onFocusDone, onOpenOrder }) {
   const [showCreate,setShowCreate]=useState(false);
   const [viewLp,setViewLp]=useState(null);
   const [pickId,setPickId]=useState(null);
@@ -2883,6 +2990,7 @@ function LicensePlatesTab({ fabricators, lps, parts, customers, packingSlipTypes
         const outbound=(lp.type||"Outbound")==="Outbound";
         const checked=(lp.items||[]).filter(i=>i.checked).length; const hasChecklist=(lp.items||[]).some(i=>i.list||i.source);
         const done=pr.qty>0&&pr.picked>=pr.qty;
+        const avl=outbound&&lpIsPrep(lp.status)?lpAvailability(lp,lps,parts,supply):null; const stockChk=avl&&!done?avl.summary:null;
         const created=String(lp.createdAt||lp.created_at||"").slice(0,10);
         return <div key={lp.id} onClick={()=>setViewLp(lp)} style={{background:C.white,border:`1.5px solid ${issues?C.redBorder:C.border}`,borderRadius:7,padding:"12px 16px",cursor:"pointer",transition:"border-color .15s",display:"grid",gap:8}}
           onMouseEnter={e=>{e.currentTarget.style.borderColor=C.amber;}} onMouseLeave={e=>{e.currentTarget.style.borderColor=issues?C.redBorder:C.border;}}>
@@ -2903,6 +3011,7 @@ function LicensePlatesTab({ fabricators, lps, parts, customers, packingSlipTypes
                 {created&&<span>Created {fmtDate(created)}</span>}
                 {lp.quote_number&&<span>Quote <strong>{lp.quote_number}</strong></span>}
                 {lp.po_number&&<span>PO <strong>{lp.po_number}</strong></span>}
+                {avl&&<ShipDateTag date={avl.shipDate}/>}
                 <span>{(lp.items||[]).length} line{(lp.items||[]).length!==1?"s":""}</span>
               </div>
             </div>
@@ -2915,15 +3024,16 @@ function LicensePlatesTab({ fabricators, lps, parts, customers, packingSlipTypes
               <span>{pr.direct>0&&<span style={{color:C.amber,fontWeight:700}}>🚚 {pr.direct} direct-ship open</span>}{hasChecklist&&<span style={{marginLeft:pr.direct?10:0}}>☑ {checked}/{(lp.items||[]).length} checked</span>}</span>
             </div>
             <div style={{background:C.border,height:6,borderRadius:3,overflow:"hidden"}}><div style={{height:"100%",width:`${pr.picked/pr.qty*100}%`,background:done?C.greenText:C.amber}}/></div>
+            {stockChk&&<div style={{fontSize:12,marginTop:6,overflowWrap:"anywhere"}}><StockSummary summary={stockChk}/></div>}
           </div>}
         </div>;
       })}
       {shown.length===0&&<div style={{textAlign:"center",padding:48,color:C.textLight}}>{lps.length===0?"No license plates yet. Create one from an order.":"No license plates match."}</div>}
     </div>
     {showCreate&&<CreateLpModal parts={parts} customers={customers} packingSlipTypes={packingSlipTypes} actions={actions} onClose={()=>setShowCreate(false)}/>}
-    {viewLp&&lps.find(l=>l.id===viewLp.id)&&<LpDetailModal fabricators={fabricators} lp={lps.find(l=>l.id===viewLp.id)} parts={parts} customers={customers} packingSlipTypes={packingSlipTypes} mfgBarcodes={mfgBarcodes||[]} actions={actions}
+    {viewLp&&lps.find(l=>l.id===viewLp.id)&&<LpDetailModal fabricators={fabricators} lp={lps.find(l=>l.id===viewLp.id)} lps={lps} supply={supply} parts={parts} customers={customers} packingSlipTypes={packingSlipTypes} mfgBarcodes={mfgBarcodes||[]} actions={actions}
       onClose={()=>setViewLp(null)} onStartPick={id=>{setViewLp(null);setPickId(id);}} onOpenOrder={onOpenOrder}/>}
-    {pickId&&<PickScreen lpId={pickId} lps={lps} parts={parts} mfgBarcodes={mfgBarcodes||[]} actions={actions} onClose={()=>setPickId(null)}/>}
+    {pickId&&<PickScreen lpId={pickId} lps={lps} supply={supply} parts={parts} mfgBarcodes={mfgBarcodes||[]} actions={actions} onClose={()=>setPickId(null)}/>}
   </div>;
 }
 
@@ -3189,7 +3299,7 @@ document.getElementById("opBc").onchange=function(e){ document.body.classList.to
   w.document.close();
 }
 
-function LpDetailModal({ fabricators, lp, parts, customers, packingSlipTypes, mfgBarcodes, actions, onClose, onStartPick, onOpenOrder }) {
+function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, packingSlipTypes, mfgBarcodes, actions, onClose, onStartPick, onOpenOrder }) {
   // Every change saves as soon as it is made (text fields when you leave the box,
   // quantities ~0.7 s after the last change). Status changes use the buttons at the top.
   const [status,setStatus]=useState(lp.status);
@@ -3257,6 +3367,7 @@ function LpDetailModal({ fabricators, lp, parts, customers, packingSlipTypes, mf
   const pickedOf=it=>it.picked||0;
   const isDirect=it=>it.source==="direct";
   const shortLines=items.filter(it=>!isDirect(it)&&pickedOf(it)<it.qty);
+  const stockAvail=canPick?lpAvailability({...lp,items},lps,parts,supply):null;
   const directOpen=items.filter(it=>isDirect(it)&&!it.checked);
   const checkedCount=items.filter(it=>it.checked).length;
   const hasChecklist=items.some(it=>it.list||it.source);
@@ -3534,6 +3645,10 @@ function LpDetailModal({ fabricators, lp, parts, customers, packingSlipTypes, mf
             ⚠ Shipped short — {shortLines.map(it=>`${it.partId} (${it.qty-pickedOf(it)} short)`).join(", ")}
           </div>
         )}
+        {stockAvail&&stockAvail.summary.lines-stockAvail.summary.picked>0&&<div style={{background:stockAvail.summary.out?C.redLight:stockAvail.summary.partial?C.warnBg:C.greenBg,border:`1px solid ${stockAvail.summary.out?C.redBorder:stockAvail.summary.partial?C.warnBdr:C.greenBdr}`,borderRadius:6,padding:"8px 12px",marginBottom:8,fontSize:12}}>
+          <div style={{marginBottom:4}}><ShipDateTag date={stockAvail.shipDate}/></div>
+          <StockSummary summary={stockAvail.summary}/>
+        </div>}
         {items.map((it,i)=>{
           const p=parts.find(x=>x.id===it.partId);
           return (
@@ -3558,6 +3673,7 @@ function LpDetailModal({ fabricators, lp, parts, customers, packingSlipTypes, mf
                     <button onClick={()=>unpick(it.partId,i)} disabled={pickedOf(it)<=0} style={{border:`1px solid ${C.border}`,background:C.white,borderRadius:4,padding:"2px 8px",fontSize:12,cursor:"pointer"}}>↩ Undo</button>
                   </>}
                 </div>}
+                {stockAvail&&<div style={{marginTop:4}}><StockStatusLine a={stockAvail.byIdx.get(i)} uom={p?.uom||""}/></div>}
               </div>
               <div style={{display:"flex",alignItems:"center",gap:6,flexShrink:0,marginLeft:10}}>
                 {isPending&&<>
@@ -5162,12 +5278,12 @@ function MainApp({ user, onSignOut }) {
         </div>}
         {error&&<div style={{background:C.redLight,border:`1px solid ${C.redBorder}`,borderRadius:8,padding:"14px 18px",marginBottom:16,color:C.red,fontSize:13}}>❌ {error}</div>}
         {loading?<Spinner text="Loading from Supabase…"/>
-          :tab==="scan"?<ScanTab onOpenLabels={()=>setTab("binlabels")} purchaseOrders={purchaseOrders} poLines={poLines} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} lps={lps} mfgBarcodes={mfgBarcodes} actions={actions}/>
+          :tab==="scan"?<ScanTab orders={orders} onOpenLabels={()=>setTab("binlabels")} purchaseOrders={purchaseOrders} poLines={poLines} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} lps={lps} mfgBarcodes={mfgBarcodes} actions={actions}/>
           :tab==="parts"?<PartsTab partFocus={partFocus} onPartFocusDone={()=>setPartFocus(null)} lps={lps} onOpenLabels={()=>setTab("binlabels")} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions}/>
           :tab==="suppliers"?<SuppliersTab suppliers={suppliers} parts={parts} actions={actions}/>
           :tab==="customers"?<CustomersTab customers={customers} lps={lps} actions={actions}/>
           :tab==="inventory"?<InventoryTab parts={parts} suppliers={suppliers} replen={replen} onOpenReplenishment={()=>setTab("replenish")}/>
-          :tab==="lp"?<LicensePlatesTab fabricators={fabricators} lps={lps} parts={parts} customers={customers} packingSlipTypes={packingSlipTypes} mfgBarcodes={mfgBarcodes} actions={actions} focus={lpFocus} onFocusDone={()=>setLpFocus(null)} onOpenOrder={openOrder}/>
+          :tab==="lp"?<LicensePlatesTab fabricators={fabricators} lps={lps} supply={{orders,purchaseOrders,poLines}} parts={parts} customers={customers} packingSlipTypes={packingSlipTypes} mfgBarcodes={mfgBarcodes} actions={actions} focus={lpFocus} onFocusDone={()=>setLpFocus(null)} onOpenOrder={openOrder}/>
           :tab==="binlabels"?<BinLabelsTab parts={parts.filter(isActive)} allParts={parts} labelQueue={labelQueue} actions={actions} ui={{C,Btn,Input,Sel,SectionTitle}}/>
           :tab==="orders"?<OrdersTab packingLines={packingLines} packingSlipTypes={packingSlipTypes} lps={lps} orders={orders} orderLines={orderLines} maintLines={maintLines} customers={customers} vesselModels={vesselModels} controlLines={controlLines} maintKits={maintKits} kitLines={kitLines} parts={parts} actions={actions} focus={orderFocus} onFocusDone={()=>setOrderFocus(null)} onOpenLp={openLp}/>
           :tab==="controllists"?<ControlListsTab vesselModels={vesselModels} controlLines={controlLines} maintKits={maintKits} kitLines={kitLines} parts={parts} packingSlipTypes={packingSlipTypes} actions={actions}/>
