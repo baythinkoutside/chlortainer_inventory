@@ -37,7 +37,9 @@ export function parseSlip(items) {
     quote = (joined.match(/^\S+/) || [""])[0];
     const dates = (joined.replace(/\s*\/\s*/g, "/").match(/\d{1,2}\/\d{1,2}\/\d{4}/g)) || [];
     slipDate = dates[0] || "";
-    po = (joined.match(/(\d{3,}-\d{2,})\s*$/) || [, ""])[1];
+    // P.O. = whatever is left on the row after the quote number and the dates (e.g. 26-200-02, 70286-CHLOR)
+    const restTokens = joined.replace(/\s*\/\s*/g, "/").split(/\s+/).slice(1).filter(t => !/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(t));
+    po = restTokens.join(" ");
   }
 
   const lines = []; const qtys = [];
@@ -61,7 +63,48 @@ export function parseSlip(items) {
     if (p.d > 30) continue;                       // too far away to trust
     lines[p.li].qty = qtys[p.qi].val; usedQ.add(p.qi); usedL.add(p.li);
   }
-  return { title, quote, slipDate, po, lines: lines.map(({ y, page, ...l }) => l) };
+  // Ship date: third date on the Quote Number row (Quote · Date · Ship Date · P.O.)
+  let shipDate = "";
+  if (qIdx >= 0 && rows[qIdx + 1]) {
+    const dates = (rowText(rows[qIdx + 1]).replace(/\s*\/\s*/g, "/").match(/\d{1,2}\/\d{1,2}\/\d{4}/g)) || [];
+    shipDate = dates[1] || "";
+  }
+  const { soldTo, shipTo } = readAddresses(rows, qIdx >= 0 ? qIdx : hdrIdx);
+  return { title, quote, slipDate, shipDate, po, soldTo, shipTo, lines: lines.map(({ y, page, ...l }) => l) };
+}
+
+// "Sold To:" / "Ship To:" blocks sit side by side above the Quote Number row.
+// Everything left of the "Ship To:" label belongs to Sold To; the rest to Ship To.
+function readAddresses(rows, stopIdx) {
+  const lblIdx = rows.findIndex(r => r.items.some(i => /^Sold To:?$/i.test(i.str.trim())));
+  if (lblIdx < 0 || lblIdx >= stopIdx) return { soldTo: null, shipTo: null };
+  const shipLbl = rows[lblIdx].items.find(i => /^Ship To:?$/i.test(i.str.trim()));
+  const split = shipLbl ? shipLbl.x - 4 : Infinity;
+  const sold = [], ship = [];
+  for (let k = lblIdx + 1; k < stopIdx; k++) {
+    const a = rowText(rows[k], i => i.x < split), b = rowText(rows[k], i => i.x >= split);
+    if (a) sold.push(a);
+    if (b) ship.push(b);
+  }
+  return { soldTo: parseAddress(sold), shipTo: shipLbl ? parseAddress(ship) : null };
+}
+
+// Lines of an address block -> {name, attn, address, city, state, zip, phone}
+export function parseAddress(lines) {
+  if (!lines || !lines.length) return null;
+  const out = { name: "", attn: "", address: "", city: "", state: "", zip: "", phone: "" };
+  const rest = [];
+  for (const raw of lines) {
+    const l = raw.trim();
+    let m;
+    if ((m = l.match(/^Attn:?\s*(.*)$/i))) out.attn = m[1];
+    else if (/^\(?\d{3}\)?[\s.-]*\d{3}[\s.-]*\d{4}$/.test(l)) out.phone = l;
+    else if ((m = l.match(/^(.+?),\s*([A-Z]{2})\s+(\d{5}(?:-\d{4})?)$/))) { out.city = m[1]; out.state = m[2]; out.zip = m[3]; }
+    else rest.push(l);
+  }
+  out.name = rest.shift() || "";
+  out.address = rest.join(", ");
+  return out;
 }
 
 // Which list does the slip title name? ("Ton Main Parts" -> "Main Parts")
@@ -102,4 +145,37 @@ export function matchPart(parts, no, desc) {
     flags.push("Part number not found. Pick the part or skip the line.");
   }
   return { candidates: scored, pick, flags };
+}
+
+// Match a printed number using ONE numbering scheme for the whole document.
+// scheme "old" = legacy_part_no (pre 9/16/2026 renumbering), "new" = new_part_no.
+// The other scheme is only used to explain a miss, never to pick silently.
+const norm = v => String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+export function matchPartScheme(parts, no, desc, scheme) {
+  const n = norm(no);
+  const field = scheme === "old" ? "legacy_part_no" : "new_part_no";
+  const otherField = scheme === "old" ? "new_part_no" : "legacy_part_no";
+  const otherName = scheme === "old" ? "NEW" : "OLD";
+  const score = p => similarity(desc, p.description);
+  const primary = parts.filter(p => norm(p[field]) === n).map(p => ({ part: p, score: score(p) })).sort((a, b) => b.score - a.score);
+  const other = parts.filter(p => norm(p[otherField]) === n && !primary.some(x => x.part.id === p.id)).map(p => ({ part: p, score: score(p) }));
+  const flags = [], notes = [];
+  let pick = null, hit = "primary";
+  if (primary.length === 1) {
+    pick = primary[0].part;
+    if (primary[0].score < 0.34) flags.push("Description differs from this part. Check it.");
+    if (other.length) notes.push(`Shared number: as ${scheme === "old" ? "a NEW" : "an OLD"} number, ${no} is ${other[0].part.id} (${other[0].part.description}).`);
+  } else if (primary.length > 1) {
+    flags.push("This number belongs to more than one part. Check the match.");
+    if (primary[0].score >= 0.5 && primary[0].score - primary[1].score >= 0.2) pick = primary[0].part;
+  } else if (other.length) {
+    hit = "other";
+    flags.push(`${no} is not ${scheme === "old" ? "an OLD" : "a NEW"} part number, but it is ${scheme === "old" ? "a NEW" : "an OLD"} number (${other[0].part.id}). Check the "Use old part numbers" box, or pick the part.`);
+  } else {
+    hit = "none";
+    flags.push("Part number not found. Pick the part or skip the line.");
+  }
+  const guess = primary.length ? [] : parts.map(p => ({ part: p, score: score(p) })).filter(x => x.score >= 0.6).sort((a, b) => b.score - a.score).slice(0, 4);
+  const candidates = [...primary, ...other, ...guess].filter((c, i, a) => a.findIndex(x => x.part.id === c.part.id) === i);
+  return { candidates, pick, flags, notes, hit };
 }

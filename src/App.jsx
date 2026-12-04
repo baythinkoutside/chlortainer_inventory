@@ -2,7 +2,7 @@
 import { useState, useEffect, useRef, useMemo, useId, Component } from "react";
 import { forecast, FIRM_STATUSES } from "./replenishment.js";
 import BinLabelsTab, { LP_LABEL_SIZES, lpBoxes, printLpLabels } from "./BinLabels.jsx";
-import { parseSlip, guessListType, matchPart } from "./slipParser.js";
+import { parseSlip, guessListType, matchPart, matchPartScheme, similarity } from "./slipParser.js";
 
 // ─── Supabase via CDN ─────────────────────────────────────────────────────────
 const STORAGE_KEY = "chlortainer_sb_config";
@@ -487,7 +487,7 @@ function useData() {
     await fetchAll();
   }
   // ── Build a shipment LP from an order: control list x units (manufacturing) or its part/kit lines (maintenance) ──
-  function buildOrderLpItems(order){
+  function buildOrderLpItems(order, plOverride=null){
     const map=new Map(); const skipped=[];
     const add=(partId,qty,list)=>{
       const p=parts.find(x=>x.id===partId);
@@ -504,7 +504,7 @@ function useData() {
       }
       map.set(key,it);
     };
-    const pl=packingLines.filter(l=>l.order_id===order.id);
+    const pl=plOverride||packingLines.filter(l=>l.order_id===order.id);
     if(pl.length>0){
       pl.forEach(l=>add(l.part_id,l.qty,l.list_type));
     } else if((order.order_type||"manufacturing")==="maintenance"){
@@ -555,6 +555,80 @@ function useData() {
     const id=await createLP({type:"Outbound",destination:[cust?.name,order.project_name].filter(Boolean).join(" - ")||order.id,status:"Open",quote_number:order.quote_number,po_number:order.po_number,customer_id:order.customer_id,order_id:order.id},items);
     await fetchAll();
     return {id,lines:items.length,direct:items.filter(i=>i.source==="direct").length,skipped,fromPacking};
+  }
+  // ── Import a QuickBooks sales order / packing slip PDF ─────────────────────
+  // One pass: customer (existing or new) → maintenance order with ship-to → original PDF saved →
+  // packing list (slip order) → optional order-demand lines → optional LP. Steps run in order; if one fails
+  // the error names what was already saved so nothing is silently half-done.
+  async function importSalesOrder(d){
+    const done=[];
+    try{
+      const resolve=async(spec,label)=>{
+        if(spec.id) return customers.find(c=>c.id===spec.id)||{id:spec.id,name:spec.name};
+        const {customer,isNew}=await findOrCreateCustomer(spec.form);
+        done.push(`${label} customer ${customer.name}${isNew?" (new)":" (existing)"}`);
+        return customer;
+      };
+      const sold=await resolve(d.soldTo,"Sold To");
+      const shipC=d.shipToSameAsSold?sold:await resolve(d.shipToCustomer,"Ship To");
+      const customerId=sold.id, customerName=sold.name;
+      const id=newId("ORD");
+      const st=d.shipTo||{};
+      await dbRun(_sb.from("orders").insert({id,order_type:"maintenance",customer_id:customerId,quote_number:d.quote||null,po_number:d.po||null,
+        project_name:d.projectName||null,notes:d.notes||null,status:"Open",created_by:getCurrentUser()?.id||null,
+        ship_to_name:st.name||null,ship_to_attn:st.attn||null,ship_to_address:st.address||null,ship_to_city:st.city||null,ship_to_state:st.state||null,ship_to_zip:st.zip||null,ship_to_phone:st.phone||null,
+        ship_date:d.shipDate||null,part_numbering:d.scheme,ship_to_customer_id:shipC.id}));
+      done.push(`order ${id}`);
+      let pdfSaved=false;
+      if(d.file){
+        const path=`${id}/${d.file.name.replace(/[^\w.\- ]+/g,"_")}`;
+        const {error}=await _sb.storage.from("sales-orders").upload(path,d.file,{contentType:"application/pdf",upsert:true});
+        if(!error){ await dbRun(_sb.from("orders").update({source_pdf_path:path}).eq("id",id)); pdfSaved=true; }
+      }
+      const rows=d.lines.map((l,i)=>({order_id:id,list_type:d.listType,line_no:i+1,part_id:l.partId,qty:+l.qty,printed_no:l.no||null,printed_desc:l.desc||null,slip_date:d.slipDate||null,source_file:d.file?.name||null}));
+      await dbRun(_sb.from("order_packing_lines").insert(rows));
+      done.push(`${rows.length} packing-list lines`);
+      if(d.addDemand){
+        await dbRun(_sb.from("maintenance_order_lines").insert(d.lines.map(l=>({order_id:id,line_type:"part",part_id:l.partId,qty:+l.qty,needed_by:d.shipDate||null,notes:`From sales order ${d.quote||""} line ${l.no}`.trim()}))));
+        done.push("order-demand lines");
+      }
+      let lpId=null;
+      if(d.createLp){
+        const {items}=buildOrderLpItems({id,order_type:"maintenance"},rows);
+        if(items.length){
+          lpId=await createLP({type:"Outbound",destination:[customerName,d.projectName].filter(Boolean).join(" - ")||id,status:"Open",quote_number:d.quote,po_number:d.po,customer_id:customerId,order_id:id},items);
+          done.push(`license plate ${lpId}`);
+        }
+      }
+      await logAudit("sales_order_import","order",id,{file:d.file?.name,quote:d.quote,po:d.po,part_numbering:d.scheme,lines:rows.length,customer_id:customerId,ship_to_customer_id:shipC.id,license_plate:lpId,pdf_saved:pdfSaved});
+      await fetchAll();
+      return {orderId:id,lpId,pdfSaved};
+    }catch(e){
+      await fetchAll().catch(()=>{});
+      throw new Error((e.message||String(e))+(done.length?`\n\nAlready saved: ${done.join(", ")}.`:""));
+    }
+  }
+  // Returns the existing customer with the same name + ZIP, or creates it (database decides, so no duplicates).
+  async function findOrCreateCustomer(form){
+    const {data,error}=await _sb.rpc("find_or_create_customer",{c:form});
+    if(error) throw new Error(error.message);
+    const isNew=!customers.some(c=>c.id===data.id);
+    setCustomers(prev=>[...prev.filter(c=>c.id!==data.id),data].sort((a,b)=>a.name.localeCompare(b.name)));
+    await logAudit(isNew?"customer_add":"customer_reuse","customer",data.id,{name:data.name,source:"sales_order_import"});
+    return {customer:data,isNew};
+  }
+  async function getSalesOrderPdfUrl(path){
+    const {data,error}=await _sb.storage.from("sales-orders").createSignedUrl(path,600);
+    if(error) throw new Error(error.message);
+    return data.signedUrl;
+  }
+  async function getAppSetting(key){
+    const {data}=await _sb.from("app_settings").select("value").eq("key",key).maybeSingle();
+    return data?data.value:null;
+  }
+  async function setAppSetting(key,value){
+    await dbRun(_sb.from("app_settings").upsert({key,value,updated_at:new Date().toISOString(),updated_by:getCurrentUser()?.email||null}));
+    await logAudit("setting_change","app_settings",key,{value});
   }
   // ── Picking into a license plate (shipping container) ─────────────────────
   // A pick removes stock from the TGO warehouse immediately. Stock is drawn from the
@@ -706,18 +780,22 @@ function useData() {
     await logAudit("packing_slip_type_add","packing_slip_types",name,{name});
   }
   async function addCustomer(form){
+    const dupe=findCustomerDupe(customers,form);
+    if(dupe) throw new Error(`"${dupe.name}" (ZIP ${dupe.zip||"none"}) is already a customer. Use that record instead of adding a duplicate.`);
     const {data,error} = await _sb.from("customers").insert({
       name:form.name, contact:form.contact, phone:form.phone, email:form.email,
       address_line1:form.address_line1, address_line2:form.address_line2,
       city:form.city, state:form.state, zip:form.zip
     }).select().single();
-    if(error) throw new Error(error.message);
+    if(error) throw new Error(/customers_name_zip_uniq/.test(error.message)?"A customer with this name and ZIP already exists.":error.message);
     // customers isn't in the realtime publication, so update the list here
     setCustomers(prev=>[...prev.filter(c=>c.id!==data.id),data].sort((a,b)=>a.name.localeCompare(b.name)));
     await logAudit("customer_add","customer",data.id,{name:form.name});
     return data;
   }
   async function updateCustomer(id,form){
+    const dupe=findCustomerDupe(customers,form,id);
+    if(dupe) throw new Error(`"${dupe.name}" (ZIP ${dupe.zip||"none"}) is already a customer. Those would be duplicates.`);
     const {data,error} = await _sb.from("customers").update({
       name:form.name, contact:form.contact, phone:form.phone, email:form.email,
       address_line1:form.address_line1, address_line2:form.address_line2,
@@ -941,7 +1019,7 @@ function useData() {
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,maintLines,procurement,purchaseOrders,poLines,
     loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,movePart,addSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
       saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,updateListType,
-      createOrder,updateOrder,deleteOrder,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
+      createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,queueItemLabels,updateLabelQueue,removeLabelQueue}};
 }
 
@@ -1187,6 +1265,11 @@ function partMatchesSearch(p, q){
   return [p.id,p.new_part_no,p.legacy_part_no,p.description].some(v=>(v||"").toString().toLowerCase().includes(s));
 }
 const isActive=p=>p&&p.active!==false;
+// Customer identity = name key + 5-digit ZIP. Mirrors customer_key_compact() / zip5() in the database.
+const custKey=n=>(n||"").toLowerCase().replace(/[^a-z0-9]+/g," ").replace(/\b(inc|llc|co|corp|corporation|company|ltd|the)\b/g,"").replace(/\s+/g,"");
+const zipKey=z=>(z||"").replace(/[^0-9]/g,"").slice(0,5);
+const sameCustomer=(a,b)=>!!custKey(a.name)&&custKey(a.name)===custKey(b.name)&&zipKey(a.zip)===zipKey(b.zip);
+function findCustomerDupe(customers,form,exceptId=null){ return customers.find(c=>c.id!==exceptId&&sameCustomer(c,form)); }
 function InactiveTag({ p }){
   if(!p||p.active!==false) return null;
   return <span title={p.inactive_reason||"Inactive part"} style={{fontSize:10,fontWeight:700,letterSpacing:.5,color:"#fff",background:C.red,borderRadius:4,padding:"2px 6px"}}>INACTIVE</span>;
@@ -2405,9 +2488,10 @@ function CsvImportModal({ type, actions, existingRecords, onClose }) {
         errs.push(`Row ${i+1}: missing required field(s): ${missing.join(", ")}`);
       } else {
         // Check if record exists
-        const match = existingRecords.find(r =>
-          (r[tmpl.matchOn]||"").toLowerCase() === (row[tmpl.matchOn]||"").toLowerCase()
-        );
+        const match = type==="customers"
+          ? existingRecords.find(r=>sameCustomer(r,row))
+          : existingRecords.find(r =>
+              (r[tmpl.matchOn]||"").toLowerCase() === (row[tmpl.matchOn]||"").toLowerCase());
         row._action = match ? "update" : "add";
         row._matchId = match?.id || null;
         parsed.push(row);
@@ -4219,7 +4303,13 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
       <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
         <Badge color={isMaint?"navy":"blue"}>{isMaint?"Maintenance PO":"Manufacturing"}</Badge>
         <span style={{fontSize:11,color:C.textLight}}>Created {fmtDate((order.created_at||"").slice(0,10))}</span>
+        {order.part_numbering==="old"&&<Badge color="amber">PDF used old part numbers</Badge>}
+        {order.source_pdf_path&&<button onClick={()=>run(async()=>{const u=await actions.getSalesOrderPdfUrl(order.source_pdf_path);window.open(u,"_blank","noopener");})} style={{border:`1px solid ${C.navy}`,background:C.white,color:C.navy,borderRadius:5,padding:"3px 10px",fontSize:12,fontWeight:700,cursor:"pointer"}}>📄 Sales order PDF</button>}
       </div>
+      {(order.ship_to_name||order.ship_to_address)&&<div style={{fontSize:12,color:C.textMid,background:C.offWhite,borderRadius:8,padding:"8px 12px"}}>
+        <b style={{color:C.navy}}>Ship to:</b> {[order.ship_to_name,order.ship_to_attn&&`Attn: ${order.ship_to_attn}`,order.ship_to_address,[order.ship_to_city,[order.ship_to_state,order.ship_to_zip].filter(Boolean).join(" ")].filter(Boolean).join(", "),order.ship_to_phone].filter(Boolean).join(" · ")}
+        {order.ship_date&&<> · <b style={{color:C.navy}}>Ship date:</b> {fmtDate(order.ship_date)}</>}
+      </div>}
       <div style={{display:"grid",gap:10,background:C.offWhite,borderRadius:8,padding:12}}>
         <Sel label="Customer" value={f.customer_id} onChange={set("customer_id")}><option value="">Select customer…</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</Sel>
         <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:10}}>
@@ -4245,10 +4335,242 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
   </Modal>;
 }
 
+// ─── Import a QuickBooks sales order PDF → customer + order + packing list + LP ───
+const SO_OLD_KEY="so_import_use_old_part_numbers";
+const toIsoDate=s=>{const m=(s||"").match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/);return m?`${m[3]}-${m[1].padStart(2,"0")}-${m[2].padStart(2,"0")}`:"";};
+// "SalesOrd_4295_Prysmian_Spare_Parts_from_TGO_Technologies_Inc..pdf" -> "Prysmian Spare Parts"
+function projectFromFileName(name,quote){
+  let s=(name||"").replace(/\.pdf$/i,"").replace(/_from_.*$/i,"").replace(/_/g," ");
+  s=s.replace(/^.*?\b(SalesOrd|Sales Order|PackingSlip|Packing Slip)\b\s*/i,"").replace(/^\s*SO\s+/i,"");
+  if(quote) s=s.replace(new RegExp("^\\s*"+quote.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")+"\\b"),"");
+  return s.replace(/\s+/g," ").trim();
+}
+function matchSoLines(parsedLines,parts,scheme,prev){
+  return parsedLines.map((l,k)=>{
+    const m=matchPartScheme(parts,l.no,l.desc,scheme);
+    const old=prev?.[k];
+    const flags=[...m.flags]; if(l.qty==null) flags.push("No quantity found. Type it in, or skip the line.");
+    return {id:k,no:l.no,desc:l.desc,qty:old?old.qty:(l.qty==null?"":String(l.qty)),include:old?old.include:true,
+      partId:old?.manual?old.partId:(m.pick?.id||""),manual:!!old?.manual,
+      candidates:m.candidates.map(c=>c.part.id),flags,notes:m.notes,hit:m.hit};
+  });
+}
+
+const addrToForm=a=>({name:a?.name||"",contact:a?.attn||"",phone:a?.phone||"",email:"",address_line1:a?.address||"",address_line2:"",city:a?.city||"",state:a?.state||"",zip:a?.zip||""});
+const streetKey=s=>(s||"").toLowerCase().replace(/\bstreet\b/g,"st").replace(/\bwest\b/g,"w").replace(/\beast\b/g,"e").replace(/\bnorth\b/g,"n").replace(/\bsouth\b/g,"s").replace(/\broad\b/g,"rd").replace(/\bavenue\b/g,"ave").replace(/[^a-z0-9]/g,"");
+// Customers that are, or might be, the same as this PDF address block.
+function customerMatches(customers,form){
+  const exact=customers.find(c=>sameCustomer(c,form))||null;
+  const similar=customers.filter(c=>c.id!==exact?.id&&(
+    (custKey(c.name)&&custKey(c.name)===custKey(form.name)) ||                       // same name, other ZIP
+    similarity(c.name,form.name)>=0.6 ||                                              // close spelling
+    (streetKey(c.address_line1)&&streetKey(c.address_line1)===streetKey(form.address_line1)&&zipKey(c.zip)===zipKey(form.zip)&&similarity(c.name,form.name)>=0.34)));
+  return {exact,similar};
+}
+const custLine=c=>[c.name,[c.address_line1,c.city,[c.state,zipKey(c.zip)].filter(Boolean).join(" ")].filter(Boolean).join(", ")].filter(Boolean).join(" · ");
+
+function CustomerPick({ title, hint, customers, value, onChange, allowSame=false }){
+  const isPhone=useIsPhone();
+  const {exact,similar}=customerMatches(customers,value.form);
+  const set=k=>e=>onChange({...value,form:{...value.form,[k]:e.target.value}});
+  const g2={display:"grid",gridTemplateColumns:isPhone?"minmax(0,1fr)":"minmax(0,1fr) minmax(0,1fr)",gap:10};
+  const g3={display:"grid",gridTemplateColumns:isPhone?"minmax(0,1fr) minmax(0,1fr)":"minmax(0,2fr) minmax(0,.6fr) minmax(0,1fr)",gap:10};
+  const suggested=[exact,...similar].filter(Boolean);
+  return <div style={{border:`1.5px solid ${C.border}`,borderRadius:8,padding:12,display:"grid",gap:10}}>
+    <div style={{fontWeight:800,fontSize:13,color:C.navy}}>{title} {hint&&<span style={{fontWeight:400,fontSize:11,color:C.textLight}}>{hint}</span>}</div>
+    <div style={{fontSize:12,color:C.textMid}}>On the PDF: {custLine(value.form)||"—"}</div>
+    <div style={{display:"flex",gap:16,fontSize:13,flexWrap:"wrap"}}>
+      {allowSame&&<label><input type="radio" checked={value.mode==="same"} onChange={()=>onChange({...value,mode:"same"})}/> Same as Sold To</label>}
+      <label><input type="radio" checked={value.mode==="existing"} onChange={()=>onChange({...value,mode:"existing",id:value.id||exact?.id||""})}/> Existing customer</label>
+      <label><input type="radio" checked={value.mode==="new"} onChange={()=>onChange({...value,mode:"new"})}/> New customer</label>
+    </div>
+    {value.mode==="existing"&&<>
+      <Sel value={value.id} onChange={e=>onChange({...value,id:e.target.value})}>
+        <option value="">Select customer…</option>
+        {suggested.length>0&&<optgroup label="Matches for this PDF">{suggested.map(c=><option key={c.id} value={c.id}>{custLine(c)}</option>)}</optgroup>}
+        <optgroup label="All customers">{customers.filter(c=>!suggested.includes(c)).map(c=><option key={c.id} value={c.id}>{custLine(c)}</option>)}</optgroup>
+      </Sel>
+      {exact&&value.id===exact.id&&<div style={{fontSize:12,color:C.greenText,fontWeight:700}}>✓ Same name and ZIP as the PDF. This existing record will be used.</div>}
+    </>}
+    {value.mode==="new"&&<>
+      {exact&&<div style={{fontSize:12,color:C.greenText,fontWeight:700}}>✓ "{exact.name}" already exists with this ZIP. It will be used; no duplicate is created.</div>}
+      {!exact&&similar.length>0&&<div style={{background:"#FFF3CD",border:`1.5px solid ${C.amber}`,borderRadius:6,padding:"8px 10px",fontSize:12,color:"#7A5A00"}}>
+        <b>⚠ Possible duplicate.</b> Is it one of these?
+        {similar.slice(0,4).map(c=><div key={c.id} style={{display:"flex",gap:8,alignItems:"center",marginTop:4,flexWrap:"wrap"}}>
+          <span>{custLine(c)}</span>
+          <button onClick={()=>onChange({...value,mode:"existing",id:c.id})} style={{border:`1px solid ${C.navy}`,background:C.white,color:C.navy,borderRadius:4,padding:"2px 8px",fontSize:11,fontWeight:700,cursor:"pointer"}}>Use this one</button>
+        </div>)}
+      </div>}
+      <div style={g2}><Input label="Name" value={value.form.name} onChange={set("name")}/><Input label="Contact (Attn)" value={value.form.contact} onChange={set("contact")}/></div>
+      <div style={g2}><Input label="Address" value={value.form.address_line1} onChange={set("address_line1")}/><Input label="Phone" value={value.form.phone} onChange={set("phone")}/></div>
+      <div style={g3}><Input label="City" value={value.form.city} onChange={set("city")}/><Input label="State" value={value.form.state} onChange={set("state")}/><Input label="ZIP" value={value.form.zip} onChange={set("zip")}/></div>
+      <div style={{fontSize:11,color:C.textLight}}>Customers are matched on name + ZIP ("Inc", "Co", punctuation and capitals are ignored). If one already exists when you press Create, it is used instead of adding a duplicate.</div>
+    </>}
+  </div>;
+}
+
+function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, actions, onClose, onCreated }){
+  const isPhone=useIsPhone();
+  const [busy,run]=useRun();
+  const [useOld,setUseOld]=useState(true);
+  const [savedDefault,setSavedDefault]=useState(true);
+  const [file,setFile]=useState(null);
+  const [reading,setReading]=useState(false);
+  const [err,setErr]=useState("");
+  const [doc,setDoc]=useState(null);          // parsed header
+  const [lines,setLines]=useState([]);
+  const blankPick={mode:"new",id:"",form:addrToForm(null)};
+  const [sold,setSold]=useState(blankPick);
+  const [ship,setShip]=useState(blankPick);
+  const [hdr,setHdr]=useState({quote:"",po:"",projectName:"",shipDate:"",listType:"",notes:""});
+  const [opts,setOpts]=useState({createLp:true,addDemand:true});
+  useEffect(()=>{ let on=true; actions.getAppSetting(SO_OLD_KEY).then(v=>{ if(on&&v!=null){ setUseOld(!!v); setSavedDefault(!!v); } }).catch(()=>{}); return()=>{on=false;}; },[]);
+  const scheme=useOld?"old":"new";
+  useEffect(()=>{ if(doc) setLines(prev=>matchSoLines(doc.lines,parts,scheme,prev)); },[scheme]);   // re-match when the box changes; manual picks are kept
+
+  async function onFile(e){
+    const f=(e.target.files||[])[0]; e.target.value=""; if(!f) return;
+    setReading(true); setErr(""); setDoc(null);
+    try{
+      const r=await readSlipPdf(f);
+      if(r.error){ setErr(r.error); return; }
+      setFile(f); setDoc(r);
+      setLines(matchSoLines(r.lines,parts,scheme,null));
+      const listNames=packingSlipTypes.map(t=>t.name);
+      setHdr({quote:r.quote||"",po:r.po||"",projectName:projectFromFileName(f.name,r.quote),shipDate:toIsoDate(r.shipDate||r.slipDate),
+        listType:guessListType(`${r.title} ${f.name.replace(/_/g," ")}`,listNames)||(listNames.includes("Spare Parts")?"Spare Parts":""),notes:""});
+      const sf=addrToForm(r.soldTo), tf=addrToForm(r.shipTo||r.soldTo);
+      const pick=f=>{ const {exact}=customerMatches(customers,f); return exact?{mode:"existing",id:exact.id,form:f}:{mode:"new",id:"",form:f}; };
+      setSold(pick(sf));
+      setShip(!r.shipTo||sameCustomer(sf,tf)?{mode:"same",id:"",form:tf}:pick(tf));
+    }catch(ex){ setErr("Could not read this file: "+(ex.message||ex)); }
+    finally{ setReading(false); }
+  }
+  const updLine=(i,ch)=>setLines(p=>p.map((l,k)=>k===i?{...l,...ch}:l));
+  const inc=lines.filter(l=>l.include);
+  const otherHits=lines.filter(l=>l.hit==="other").length, primaryHits=lines.filter(l=>l.hit==="primary").length;
+  const schemeLooksWrong=doc&&otherHits>0&&otherHits>=primaryHits;
+  const dupOrder=hdr.quote&&orders.find(o=>o.quote_number===hdr.quote);
+  const problems=[];
+  if(doc){
+    [["Sold To",sold],["Ship To",ship]].forEach(([lbl,v])=>{
+      if(v.mode==="existing"&&!v.id) problems.push(`${lbl}: choose the customer, or switch to New customer.`);
+      if(v.mode==="new"&&!v.form.name.trim()) problems.push(`${lbl}: new customer needs a name.`);
+    });
+    if(!hdr.listType) problems.push("Choose the packing list type.");
+    if(inc.length===0) problems.push("No lines selected.");
+    inc.forEach(l=>{ if(!l.partId) problems.push(`${l.no} needs a part.`); if(!(+l.qty>0)) problems.push(`${l.no} needs a quantity above 0.`); });
+  }
+  // Address printed on this order's paperwork (kept on the order even if the customer record changes later)
+  function shipSnapshot(){
+    const f=ship.mode==="same"?sold.form:ship.form;
+    const c=ship.mode==="existing"?(customers.find(x=>x.id===ship.id)||{}):ship.mode==="same"&&sold.mode==="existing"?(customers.find(x=>x.id===sold.id)||{}):{};
+    return {name:f.name||c.name,attn:f.contact||c.contact,address:f.address_line1||c.address_line1,city:f.city||c.city,state:f.state||c.state,zip:f.zip||c.zip,phone:f.phone||c.phone};
+  }
+  async function save(){
+    const r=await actions.importSalesOrder({file,scheme,quote:hdr.quote.trim(),po:hdr.po.trim(),projectName:hdr.projectName.trim(),notes:hdr.notes.trim(),
+      shipDate:hdr.shipDate||null,slipDate:toIsoDate(doc.slipDate)||null,listType:hdr.listType,
+      soldTo:sold.mode==="existing"?{id:sold.id}:{form:{...sold.form,name:sold.form.name.trim()}},
+      shipToSameAsSold:ship.mode==="same",
+      shipToCustomer:ship.mode==="existing"?{id:ship.id}:{form:{...ship.form,name:ship.form.name.trim()}},
+      shipTo:shipSnapshot(),
+      lines:inc,createLp:opts.createLp,addDemand:opts.addDemand});
+    if(!r.pdfSaved) alert("The order was created, but the PDF could not be saved with it. You can still use the order.");
+    onCreated(r.orderId);
+  }
+  const sel={fontSize:12,padding:"4px 6px",border:`1px solid ${C.border}`,borderRadius:4,maxWidth:"100%"};
+  const box={border:`1.5px solid ${C.border}`,borderRadius:8,padding:12,display:"grid",gap:10};
+  const g2={display:"grid",gridTemplateColumns:isPhone?"minmax(0,1fr)":"minmax(0,1fr) minmax(0,1fr)",gap:10};
+  const g3={display:"grid",gridTemplateColumns:isPhone?"minmax(0,1fr) minmax(0,1fr)":"minmax(0,2fr) minmax(0,.6fr) minmax(0,1fr)",gap:10};
+  const setH=k=>e=>setHdr(p=>({...p,[k]:e.target.value}));
+  const oldBox=<div style={{background:useOld?"#FFF8E6":C.offWhite,border:`1.5px solid ${useOld?C.amber:C.border}`,borderRadius:8,padding:"10px 12px"}}>
+    <label style={{display:"flex",gap:10,alignItems:"center",fontSize:14,fontWeight:700,color:C.navy,cursor:"pointer"}}>
+      <input type="checkbox" checked={useOld} onChange={e=>setUseOld(e.target.checked)} style={{width:18,height:18}}/>
+      Use old part numbers
+    </label>
+    <div style={{fontSize:11,color:C.textMid,marginTop:4,marginLeft:28}}>
+      {useOld?"Item numbers on the PDF are read as the OLD (pre-9/16/2026) numbers, e.g. 2201 = CT-4201.":"Item numbers on the PDF are read as the NEW numbers, e.g. 2201 = CT-2201."}
+      {" "}Temporary, until TGO's sales orders print the new numbers.
+      {useOld!==savedDefault&&<> <button onClick={()=>run(async()=>{await actions.setAppSetting(SO_OLD_KEY,useOld);setSavedDefault(useOld);})} style={{border:"none",background:"none",color:C.navy,textDecoration:"underline",cursor:"pointer",fontSize:11,padding:0}}>Make this the default for everyone</button></>}
+    </div>
+  </div>;
+
+  return <Modal title="Import Sales Order PDF" width={1000} onClose={onClose} confirmClose={doc?"Discard this import? Nothing has been saved yet.":null}>
+    <div style={{display:"grid",gap:14}}>
+      {oldBox}
+      <div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
+        <label style={{display:"inline-block",padding:"8px 16px",borderRadius:6,background:C.navy,color:"#fff",fontSize:13,fontWeight:700,cursor:reading?"wait":"pointer"}}>
+          {reading?"Reading…":doc?"Choose a different PDF":"Choose sales order PDF"}<input type="file" accept="application/pdf,.pdf" disabled={reading} onChange={onFile} style={{display:"none"}}/>
+        </label>
+        <span style={{fontSize:12,color:C.textLight}}>{file?file.name:"The QuickBooks sales order or packing slip PDF. Nothing is saved until you press Create."}</span>
+      </div>
+      {err&&<div style={{background:C.redLight,border:`1px solid ${C.redBorder}`,borderRadius:6,padding:10,fontSize:12,color:C.red}}>{err}</div>}
+      {doc&&<>
+        {schemeLooksWrong&&<div style={{background:"#FFF3CD",border:`1.5px solid ${C.amber}`,borderRadius:6,padding:10,fontSize:13,fontWeight:700,color:"#7A5A00"}}>
+          ⚠ Most items look like {useOld?"NEW":"OLD"} part numbers. Did you mean to {useOld?"uncheck":"check"} "Use old part numbers"?</div>}
+        {dupOrder&&<div style={{fontSize:12,color:C.amber,fontWeight:700}}>⚠ Order {dupOrder.id} already has quote number {hdr.quote}. Creating this makes a second order.</div>}
+
+        <CustomerPick title="Sold To" hint="the customer on the order" customers={customers} value={sold} onChange={setSold}/>
+        <CustomerPick title="Ship To" hint="saved as its own customer record and linked to the order" customers={customers} value={ship} onChange={setShip} allowSame/>
+
+        <div style={box}>
+          <div style={{fontWeight:800,fontSize:13,color:C.navy}}>Order <span style={{fontWeight:400,fontSize:11,color:C.textLight}}>created as a Maintenance order</span></div>
+          <div style={g2}><Input label="Quote number" value={hdr.quote} onChange={setH("quote")}/><Input label="Customer P.O. number" value={hdr.po} onChange={setH("po")}/></div>
+          <div style={g2}><Input label="Project name" value={hdr.projectName} onChange={setH("projectName")}/><Input label="Ship date" type="date" value={hdr.shipDate} onChange={setH("shipDate")}/></div>
+          <div style={g2}>
+            <Sel label="Packing list type" value={hdr.listType} onChange={setH("listType")}><option value="">Choose…</option>{packingSlipTypes.map(t=><option key={t.name}>{t.name}</option>)}</Sel>
+            <Input label="Notes" value={hdr.notes} onChange={setH("notes")}/>
+          </div>
+        </div>
+
+        <div style={box}>
+          <div style={{fontWeight:800,fontSize:13,color:C.navy}}>Items <span style={{fontWeight:400,fontSize:11,color:C.textLight}}>· in PDF order · read as {useOld?"OLD":"NEW"} part numbers · amber lines need a look</span></div>
+          {lines.map((l,i)=>{
+            const p=parts.find(x=>x.id===l.partId);
+            const cands=l.candidates.map(id=>parts.find(x=>x.id===id)).filter(Boolean);
+            const rest=parts.filter(x=>isActive(x)&&!l.candidates.includes(x.id));
+            const warn=[...l.flags];
+            if(p&&!isActive(p)) warn.push(`${p.id} is marked ${p.part_status||"Inactive"}. It can still be picked if it's on the shelf.`);
+            if(p&&p.directFrom) warn.push(`Ships direct from ${p.directFrom}; it won't be picked here.`);
+            else if(p&&+l.qty>0&&(p.stock||0)<+l.qty) warn.push(`Short: ${p.stock||0} in stock, need ${l.qty}.`);
+            return <div key={l.id} style={{display:"grid",gridTemplateColumns:isPhone?"24px minmax(0,1fr) 60px":"24px minmax(0,1.2fr) 60px minmax(0,1.5fr) 110px",gap:8,alignItems:"start",padding:"6px 4px",borderTop:`1px solid ${C.border}`,background:!l.include?"#f4f4f4":warn.length?"#FFF8E6":"transparent",opacity:l.include?1:.6}}>
+              <input type="checkbox" checked={l.include} onChange={e=>updLine(i,{include:e.target.checked})} style={{marginTop:4}}/>
+              <div style={{fontSize:12}}>
+                <b style={{fontFamily:"monospace"}}>{l.no}</b> {l.desc}
+                {p&&<div style={{fontFamily:"monospace",fontSize:11,color:C.navy,fontWeight:700}}>{l.no} → {p.id}</div>}
+                {warn.map((f,k)=><div key={k} style={{color:C.amber,fontWeight:700,fontSize:11}}>⚠ {f}</div>)}
+                {l.notes.map((n,k)=><div key={"n"+k} style={{color:C.textMid,fontSize:11}}>ⓘ {n}</div>)}
+              </div>
+              <input type="number" min="0" value={l.qty} onChange={e=>updLine(i,{qty:e.target.value})} style={{...sel,width:56,fontFamily:"monospace"}}/>
+              <select value={l.partId} onChange={e=>updLine(i,{partId:e.target.value,manual:true})} style={{...sel,...(isPhone?{gridColumn:"2 / -1",minHeight:40}:{})}}>
+                <option value="">Choose part…</option>
+                {cands.length>0&&<optgroup label="Suggested">{cands.map(x=><option key={x.id} value={x.id}>{x.id} · {x.description}</option>)}</optgroup>}
+                <optgroup label="All parts">{rest.map(x=><option key={x.id} value={x.id}>{x.id} · {x.description}</option>)}</optgroup>
+              </select>
+              {!isPhone&&<div style={{fontSize:11,color:C.textMid}}>{p?<>Stock <b>{p.stock||0}</b><br/>Bin <b>{p.location||"—"}</b></>:""}</div>}
+            </div>;
+          })}
+        </div>
+
+        <div style={{display:"grid",gap:6,fontSize:13}}>
+          <label><input type="checkbox" checked={opts.createLp} onChange={e=>setOpts(o=>({...o,createLp:e.target.checked}))}/> Create the license plate now (lines in PDF order; pick list sorts by bin)</label>
+          <label><input type="checkbox" checked={opts.addDemand} onChange={e=>setOpts(o=>({...o,addDemand:e.target.checked}))}/> Add the lines to order demand (Replenishment)</label>
+        </div>
+        {problems.length>0&&<div style={{fontSize:12,color:C.red}}>{problems.slice(0,6).map((p,i)=><div key={i}>• {p}</div>)}{problems.length>6&&<div>…and {problems.length-6} more</div>}</div>}
+        <div style={{display:"flex",justifyContent:"flex-end",gap:8}}>
+          <Btn variant="outline" onClick={onClose}>Cancel</Btn>
+          <Btn disabled={busy||problems.length>0} onClick={()=>run(save)}>{busy?"Creating…":`Create order${opts.createLp?" + LP":""}`}</Btn>
+        </div>
+      </>}
+    </div>
+  </Modal>;
+}
+
 function OrdersTab({ packingLines, packingSlipTypes, lps, orders, orderLines, maintLines, customers, vesselModels, controlLines, maintKits, kitLines, parts, actions, focus, onFocusDone, onOpenLp }) {
   const [typeFilter,setTypeFilter]=useState("all");
   const [search,setSearch]=useState("");
   const [showNew,setShowNew]=useState(false);
+  const [showImport,setShowImport]=useState(false);
   const [openId,setOpenId]=useState(null);
   useEffect(()=>{ if(focus){ setOpenId(focus.id); onFocusDone?.(); } },[focus]);   // opened from an LP
   const custName=(id)=>customers.find(c=>c.id===id)?.name||"";
@@ -4261,6 +4583,7 @@ function OrdersTab({ packingLines, packingSlipTypes, lps, orders, orderLines, ma
       <select value={typeFilter} onChange={e=>setTypeFilter(e.target.value)} style={inputStyle}>
         <option value="all">All orders</option><option value="manufacturing">Manufacturing</option><option value="maintenance">Maintenance</option>
       </select>
+      <Btn variant="outline" onClick={()=>setShowImport(true)}>📄 Import Sales Order PDF</Btn>
       <Btn onClick={()=>setShowNew(true)}>+ New Order</Btn>
     </div>
     <div style={{display:"grid",gap:10}}>
@@ -4294,6 +4617,7 @@ function OrdersTab({ packingLines, packingSlipTypes, lps, orders, orderLines, ma
       })}
       {shown.length===0&&<div style={{textAlign:"center",padding:48,color:C.textLight}}>No orders yet. Create one to start planning demand.</div>}
     </div>
+    {showImport&&<SalesOrderImportModal customers={customers} orders={orders} parts={parts} packingSlipTypes={packingSlipTypes} actions={actions} onClose={()=>setShowImport(false)} onCreated={id=>{setShowImport(false);setOpenId(id);}}/>}
     {showNew&&<NewOrderModal customers={customers} actions={actions} onClose={()=>setShowNew(false)} onCreated={id=>{setShowNew(false);setOpenId(id);}}/>}
     {open&&<OrderDetailModal packingLines={packingLines} packingSlipTypes={packingSlipTypes} lps={lps} order={open} customers={customers} orderLines={orderLines} maintLines={maintLines} vesselModels={vesselModels} controlLines={controlLines} maintKits={maintKits} kitLines={kitLines} parts={parts} actions={actions} onClose={()=>setOpenId(null)} onOpenLp={onOpenLp}/>}
   </div>;
