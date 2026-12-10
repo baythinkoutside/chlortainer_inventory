@@ -1,5 +1,5 @@
 // ChlorTainer Inventory System v2.1
-import { useState, useEffect, useRef, useMemo, useId, Component } from "react";
+import { useState, useEffect, useRef, useMemo, useId, Component, createContext, useContext } from "react";
 import { forecast, FIRM_STATUSES } from "./replenishment.js";
 import BinLabelsTab, { LP_LABEL_SIZES, lpBoxes, printLpLabels } from "./BinLabels.jsx";
 import { parseSlip, guessListType, matchPart, matchPartScheme, similarity } from "./slipParser.js";
@@ -1379,7 +1379,7 @@ function ReceiveResult({ result, parts, suppliers, mfgBarcodes, lastScanned, rec
         <div style={{fontWeight:700,fontSize:15,color:C.navy,marginTop:2}}>{live.description}</div>
         <div style={{display:"flex",gap:16,marginTop:8,flexWrap:"wrap"}}>
           <div><div style={{fontSize:10,color:C.textLight,textTransform:"uppercase"}}>Current Stock</div><div style={{fontFamily:"monospace",fontSize:18,fontWeight:700,color:C.navy}}>{live.stock} {live.uom}</div></div>
-          <div><div style={{fontSize:10,color:C.textLight,textTransform:"uppercase"}}>Location</div><div style={{fontFamily:"monospace",fontSize:14,color:C.navy}}>{live.location||"—"}</div></div>
+          <div><div style={{fontSize:10,color:C.textLight,textTransform:"uppercase",marginBottom:2}}>Location</div><PartLoc p={live} qty={false} big/></div>
           {mfgMatch&&<div><div style={{fontSize:10,color:C.textLight,textTransform:"uppercase"}}>Scanned product barcode</div><div style={{fontSize:13,color:C.navy}}><span style={{fontFamily:"monospace"}}>{mfgMatch.barcode}</span>{sup?` · ${sup.name}`:""}</div></div>}
         </div>
       </div>
@@ -1457,7 +1457,7 @@ function StockCountForm({ part, actions, onDone, onCancel }){
     <div style={{display:"flex",gap:16,flexWrap:"wrap"}}>
       <div><div style={{fontSize:10,color:C.textLight,textTransform:"uppercase"}}>In the app</div><div style={{fontFamily:"monospace",fontSize:20,fontWeight:700,color:C.navy}}>{system} {part.uom||"EA"}</div></div>
       <div><div style={{fontSize:10,color:C.textLight,textTransform:"uppercase"}}>Difference</div><div style={{fontFamily:"monospace",fontSize:20,fontWeight:700,color:delta===0?C.greenText:delta>0?C.navy:C.red}}>{delta>0?"+":""}{delta}</div></div>
-      {part.location&&<div><div style={{fontSize:10,color:C.textLight,textTransform:"uppercase"}}>Bin</div><div style={{fontFamily:"monospace",fontSize:16,color:C.navy}}>{part.location}</div></div>}
+      <div><div style={{fontSize:10,color:C.textLight,textTransform:"uppercase",marginBottom:2}}>Bin</div><PartLoc p={part} qty={false} big/></div>
     </div>
     <Field label="Counted on the shelf">
       <div style={{display:"flex",alignItems:"center",gap:10}}>
@@ -1813,6 +1813,7 @@ function PickScreen({ lpId, lps, supply, parts, mfgBarcodes, actions, onClose })
                   <div style={{flex:1,minWidth:0}}>
                     <div style={{fontWeight:800,fontSize:15,color:C.navy}}>{p?.description||it.description||"—"}</div>
                     <div style={{fontFamily:"monospace",fontSize:12,color:C.amber,fontWeight:700}}>{it.partId} <LegacyNote p={p}/></div>
+                    {p&&<div style={{marginTop:4}}><PartLoc p={p} big/></div>}
                     {(it.list||it.box)&&<div style={{fontSize:12,color:C.textMid}}>📋 {it.list}{it.box&&it.box!==it.list?` · ${it.box}`:""}</div>}
                   </div>
                   {p?.image_url&&<img src={p.image_url} alt="" style={{width:56,height:56,objectFit:"cover",borderRadius:6,border:`1px solid ${C.border}`,flexShrink:0}}/>}
@@ -2199,6 +2200,28 @@ function MovePendingList({ parts, onOpen }){
   </div>;
 }
 
+// ─── Bin + on-hand chip, shown wherever a part appears ────────────────────────
+// Tapping it opens the Move dialog (staff screens only: the fabricator app has no
+// provider, so there it would be plain text — and it isn't used there at all).
+const PartLocCtx=createContext(null);
+function PartLoc({ p, qty=true, big=false, style }){
+  const ctx=useContext(PartLocCtx);
+  if(!p) return null;
+  const pend=isMovePending(p), noBin=!p.location&&!pend;
+  const out=!(+p.stock>0);
+  const st={display:"inline-flex",alignItems:"center",gap:5,flexWrap:"wrap",fontSize:big?13:11,lineHeight:1.3,padding:big?"5px 10px":"2px 8px",borderRadius:12,
+    border:`1px solid ${pend?C.warnBdr:noBin?C.border:"#9DC3E6"}`,background:pend?C.warnBg:noBin?C.offWhite:"#EBF2FA",color:pend?C.warnText:C.navy,
+    fontWeight:600,textAlign:"left",verticalAlign:"middle",...style};
+  const body=<>
+    <span>📍 <b style={{fontFamily:"monospace"}}>{p.location||(pend?"Move pending":"No bin")}</b></span>
+    {qty&&<span style={{color:out?C.red:C.textMid}}>· <b style={{fontFamily:"monospace"}}>{p.stock??0}</b> {p.uom||"EA"} on hand</span>}
+    {ctx&&<span aria-hidden="true" style={{opacity:.55}}>✎</span>}
+  </>;
+  if(!ctx) return <span style={st}>{body}</span>;
+  return <button type="button" title={`Change location of ${p.id}`} aria-label={`Location ${p.location||"none"}, ${p.stock??0} on hand. Change location of ${p.id}`}
+    onMouseDown={e=>e.stopPropagation()} onClick={e=>{ e.stopPropagation(); e.preventDefault(); ctx.open(p); }} style={{...st,cursor:"pointer",minHeight:big?36:24}}>{body}</button>;
+}
+
 function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, replenByPart, lps, onOpenLabels, partFocus, onPartFocusDone }) {
   const [movePartOf,setMovePartOf]=useState(null);
   const [search,setSearch]=useState("");
@@ -2251,7 +2274,7 @@ function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, reple
             <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:4}}><span style={{fontFamily:"monospace",fontSize:12,fontWeight:700,color:C.amber}}>{p.id}</span><InactiveTag p={p}/><LegacyNote p={p}/></div>
             <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
               <Badge color="navy">{p.category}</Badge>
-              <span style={{fontSize:12,color:isMovePending(p)?C.warnText:C.textLight,fontWeight:isMovePending(p)?700:400}}>📍 {locText(p)}</span>
+              <PartLoc p={p} qty={false}/>
               <span style={{fontSize:12,color:C.textLight}}>{p.suppliers?.length||0} supplier{p.suppliers?.length!==1?"s":""}</span>
             </div>
           </div>
@@ -2921,7 +2944,7 @@ function InventoryTab({ parts:allParts, suppliers, replen, onOpenReplenishment }
             <div style={{minWidth:0,flex:1}}>
               <div style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}><span style={{fontFamily:"monospace",fontSize:12,fontWeight:700,color:C.amber}}>{p.id}</span><Badge color={st.color}>{st.label}</Badge></div>
               <div style={{fontWeight:700,fontSize:14,color:C.navy,marginTop:2}}>{p.description}</div>
-              <div style={{fontSize:11,color:C.textLight,marginTop:2}}>📍 {locText(p)} · {p.category}{+p.minStock>0?` · min ${p.minStock}`:""}</div>
+              <div style={{fontSize:11,color:C.textLight,marginTop:4,display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}><PartLoc p={p} qty={false}/><span>{p.category}{+p.minStock>0?` · min ${p.minStock}`:""}</span></div>
             </div>
             <div style={{display:"flex",gap:10}}>
               {num(p.stock??0,`${p.uom||"EA"} on hand`,!(p.stock>0)?C.red:C.navy)}
@@ -3091,7 +3114,7 @@ function CreateLpModal({ parts, customers, packingSlipTypes, actions, onClose })
         <SectionTitle>Line Items</SectionTitle>
         {items.map((it,i)=>{const p=parts.find(x=>x.id===it.partId);return(
           <div key={i} style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:8,padding:"8px 12px",background:C.offWhite,borderRadius:6,marginBottom:6}}>
-            <div style={{minWidth:0,overflowWrap:"anywhere"}}><span style={{fontFamily:"monospace",fontSize:12,color:C.amber}}>{it.partId}</span><span style={{fontSize:12,color:C.textMid,marginLeft:8}}>{p?.description}</span></div>
+            <div style={{minWidth:0,overflowWrap:"anywhere"}}><span style={{fontFamily:"monospace",fontSize:12,color:C.amber}}>{it.partId}</span><span style={{fontSize:12,color:C.textMid,marginLeft:8}}>{p?.description}</span>{p&&<div style={{marginTop:3}}><PartLoc p={p}/></div>}</div>
             <div style={{display:"flex",alignItems:"center",gap:8,flexShrink:0}}><span style={{fontFamily:"monospace",fontSize:13,fontWeight:700,color:C.navy}}>×{it.qty}</span><Btn variant="ghost" style={{padding:"2px 6px",fontSize:12}} onClick={()=>setItems(p=>p.filter((_,j)=>j!==i))}>✕</Btn></div>
           </div>
         );})}
@@ -3657,7 +3680,7 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
                 {p?.image_url&&<img src={p.image_url} alt={it.partId} style={{width:40,height:40,objectFit:"cover",borderRadius:4,float:"right",marginLeft:8}}/>}
                 <BarcodeDisplay code={it.partId}/>
                 <div style={{fontWeight:700,fontSize:13,color:C.navy,marginTop:4}}>{p?.description||"—"}</div>
-                <div style={{fontSize:11,color:C.textLight,marginTop:2}}>{p?.category} · {p?.uom}{p?.location&&!isDirect(it)?` · 📍 ${p.location}`:""}</div>
+                <div style={{fontSize:11,color:C.textLight,marginTop:2,display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}><span>{p?.category} · {p?.uom}</span>{p&&!isDirect(it)&&<PartLoc p={p}/>}</div>
                 {(it.list||it.box)&&<div style={{fontSize:11,color:C.textMid,marginTop:2}}>📋 {it.list}{it.box&&it.box!==it.list?` · ${it.box}`:""}</div>}
                 {isDirect(it)&&<div style={{marginTop:4,fontSize:12,color:C.amber,fontWeight:700}}>🚚 Ships direct from {it.supplier||"supplier"}{it.supplier_po?` · PO ${it.supplier_po}`:""}{it.direct_status?` · ${it.direct_status}`:""} <span style={{fontWeight:400,color:C.textLight}}>(not from TGO stock)</span></div>}
                 {hasChecklist&&<div style={{marginTop:6}}><button onClick={()=>toggleCheck(i)} style={{border:`1.5px solid ${it.checked?"#6FBF8E":C.border}`,background:it.checked?"#F1FAF4":C.white,color:it.checked?C.greenText:C.textMid,borderRadius:5,padding:"3px 10px",fontSize:12,fontWeight:700,cursor:"pointer"}}>{it.checked?"✓ Checked":"☐ Check off"}</button>{it.checked&&it.checked_by&&<span style={{fontSize:11,color:C.textLight,marginLeft:8}}>{it.checked_by}{it.checked_at?` · ${new Date(it.checked_at).toLocaleDateString()}`:""}</span>}</div>}
@@ -3873,7 +3896,7 @@ function LineEditor({ title, subtitle, lines, parts, qtyLabel, onAdd, onQty, onR
       const p=parts.find(x=>x.id===l.part_id);
       return <div key={l.id} style={{display:"flex",alignItems:"center",gap:10,padding:"6px 0",borderBottom:`1px solid ${C.border}`,flexWrap:"wrap"}}>
         <span style={{fontFamily:"monospace",fontSize:12,color:C.amber,fontWeight:700,minWidth:96}}>{l.part_id}</span>
-        <span style={{flex:"1 1 160px",fontSize:12,color:C.textMid}}>{p?.description||"—"}</span>
+        <span style={{flex:"1 1 160px",fontSize:12,color:C.textMid}}>{p?.description||"—"}{p&&<span style={{display:"block",marginTop:3}}><PartLoc p={p}/></span>}</span>
         <input key={l.id+":"+q(l)} type="number" min="0.01" step="any" defaultValue={q(l)}
           onBlur={e=>{const v=+e.target.value; if(v>0&&v!==+q(l)) run(()=>onQty(l,v));}}
           style={{...inputStyle,width:70,padding:"4px 8px",textAlign:"center",fontFamily:"monospace",fontWeight:700}}/>
@@ -4208,7 +4231,7 @@ function MaintenanceLines({ order, lines, parts, maintKits, kitLines, actions })
             <Badge color={ml.line_type==="kit"?"navy":"blue"}>{ml.line_type==="kit"?"Kit":"Part"}</Badge>
             {ml.line_type==="kit"
               ? <span style={{fontWeight:800,color:C.navy,fontSize:13}}>{k?.name||ml.kit_id} <span style={{fontWeight:500,color:C.textLight,fontSize:11}}>({kitSize} part line(s))</span></span>
-              : <span><span style={{fontFamily:"monospace",fontSize:12,color:C.amber,fontWeight:700}}>{ml.part_id}</span> <span style={{fontSize:12,color:C.textMid}}>{p?.description}</span></span>}
+              : <span><span style={{fontFamily:"monospace",fontSize:12,color:C.amber,fontWeight:700}}>{ml.part_id}</span> <span style={{fontSize:12,color:C.textMid}}>{p?.description}</span> {p&&<PartLoc p={p}/>}</span>}
             {ml.line_type==="part"&&<DirectShipNote part={p}/>}
             {ml.line_type==="kit"&&(()=>{ const d=kitLines.filter(l=>l.kit_id===ml.kit_id).map(l=>parts.find(x=>x.id===l.part_id)).filter(x=>x?.directFrom);
               return d.length?<span style={{fontSize:11,fontWeight:700,color:"#8A5A00"}}>🚚 {d.map(x=>x.id).join(", ")} ship{d.length===1?"s":""} direct · not picked</span>:null; })()}
@@ -4835,7 +4858,7 @@ function PoGroupCard({ g, supplier, parts, draftKeys, canCreate, onCreate, busy,
       <thead><tr>{["SKU","Description","Supplier part no.","Qty","Unit","Extended","Need by"].map(h=><th key={h} style={thS}>{h}</th>)}</tr></thead>
       <tbody>{g.lines.map(l=><tr key={l.part_id}>
         <td style={{...tdS,fontFamily:"monospace",fontWeight:700,color:C.amber}}>{l.part_id}</td>
-        <td style={tdS}>{parts.find(p=>p.id===l.part_id)?.description}</td>
+        <td style={tdS}>{parts.find(p=>p.id===l.part_id)?.description}{parts.find(p=>p.id===l.part_id)&&<div style={{marginTop:3}}><PartLoc p={parts.find(p=>p.id===l.part_id)}/></div>}</td>
         <td style={{...tdS,fontFamily:"monospace"}}>{l.mfg_part_no||"—"}</td>
         <td style={{...tdS,fontFamily:"monospace",fontWeight:700}}>{l.qty}</td>
         <td style={{...tdS,fontFamily:"monospace"}}>{money(l.unit_cost)}</td>
@@ -4982,6 +5005,7 @@ function ReplenishmentTab({ parts, suppliers, orders, orderLines, controlLines, 
                 <td style={tdS}>
                   <div style={{fontFamily:"monospace",fontWeight:700,color:C.amber}}>{r.part_id}</div>
                   <div style={{color:C.textMid,maxWidth:240}}>{r.description}</div>
+                  {parts.find(p=>p.id===r.part_id)&&<div style={{marginTop:3}}><PartLoc p={parts.find(p=>p.id===r.part_id)}/></div>}
                   <div style={{display:"flex",gap:4,flexWrap:"wrap",marginTop:4}}>
                     {r.flags.map(f=><Badge key={f} color={flagColor(f)}>{f==="po_arrives_late"?`PO ${r.po_late_days}d late`:(FLAG_LABELS[f]||f)}</Badge>)}
                     {draftKeys.has(`${r.supplier_id}|${r.part_id}`)&&<Badge color="blue">In draft PO</Badge>}
@@ -5028,7 +5052,7 @@ function ReplenishmentTab({ parts, suppliers, orders, orderLines, controlLines, 
           <tbody>{itemRows.slice(0,60).map(p=>{
             const pr=procurement.find(x=>x.part_id===p.id);
             return <tr key={p.id}>
-              <td style={tdS}><div style={{fontFamily:"monospace",fontWeight:700,color:C.amber}}>{p.id}</div><div style={{color:C.textMid,maxWidth:260}}>{p.description}</div>{(p.suppliers||[]).length===0&&<Badge color="red">No supplier</Badge>}</td>
+              <td style={tdS}><div style={{fontFamily:"monospace",fontWeight:700,color:C.amber}}>{p.id}</div><div style={{color:C.textMid,maxWidth:260}}>{p.description}</div><div style={{marginTop:3}}><PartLoc p={p}/></div>{(p.suppliers||[]).length===0&&<Badge color="red">No supplier</Badge>}</td>
               <td style={tdS}>{POLICY_INFO[pr?.policy||"order_driven"][0]}{!pr&&<div style={{fontSize:10,color:C.textLight}}>default</div>}</td>
               <td style={tdS}>{pr?.preferred_supplier_id?suppliers.find(s=>s.id===pr.preferred_supplier_id)?.name:<span style={{color:C.textLight}}>cheapest</span>}</td>
               <td style={{...tdS,fontFamily:"monospace"}}>{pr?.lead_time_days??p.suppliers?.[0]?.leadDays??"—"}d</td>
@@ -5090,7 +5114,7 @@ function PoDetailModal({ po, lines, supplier, parts, actions, onClose }) {
         <tbody>{lines.map(l=>{
           const o=out(l);
           return <tr key={l.id}>
-            <td style={tdS}><div style={{fontFamily:"monospace",fontWeight:700,color:C.amber}}>{l.part_id}</div><div style={{color:C.textMid}}>{parts.find(p=>p.id===l.part_id)?.description}</div>{l.mfg_part_no&&<div style={{fontSize:10,color:C.textLight,fontFamily:"monospace"}}>{l.mfg_part_no}</div>}</td>
+            <td style={tdS}><div style={{fontFamily:"monospace",fontWeight:700,color:C.amber}}>{l.part_id}</div><div style={{color:C.textMid}}>{parts.find(p=>p.id===l.part_id)?.description}</div>{parts.find(p=>p.id===l.part_id)&&<div style={{marginTop:3}}><PartLoc p={parts.find(p=>p.id===l.part_id)}/></div>}{l.mfg_part_no&&<div style={{fontSize:10,color:C.textLight,fontFamily:"monospace"}}>{l.mfg_part_no}</div>}</td>
             <td style={{...tdS,fontFamily:"monospace",fontWeight:700}}>{l.qty}</td>
             <td style={{...tdS,fontFamily:"monospace",color:o===0?C.greenText:C.navy}}>{l.qty_received}{o>0&&<span style={{color:C.textLight}}> ({o} due)</span>}</td>
             <td style={{...tdS,fontFamily:"monospace"}}>{money(l.unit_cost)}</td>
@@ -5186,6 +5210,8 @@ function MainApp({ user, onSignOut }) {
   },[]);
   const openLp=(id,pick=false)=>{ setLpFocus({id,pick}); setTab("lp"); };
   const openOrder=(id)=>{ setOrderFocus({id}); setTab("orders"); };
+  const [moveOf,setMoveOf]=useState(null);   // part chosen from any 📍 chip
+  const locCtx=useMemo(()=>({open:p=>setMoveOf(p)}),[]);
   const {fabricators,parts,suppliers,lps,labelQueue,mfgBarcodes,supplierStock,packingSlipTypes,customers,
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,maintLines,procurement,purchaseOrders,poLines,
     loading,error,actions}=useData();
@@ -5244,6 +5270,7 @@ function MainApp({ user, onSignOut }) {
     </>}
   </div>;
   return (
+    <PartLocCtx.Provider value={locCtx}>
     <div style={{minHeight:"100vh",background:C.offWhite}}>
       <div style={{background:C.navy,borderBottom:`4px solid ${C.amber}`,position:isPhone?"sticky":"static",top:0,zIndex:900}}>
         <div style={{maxWidth:960,margin:"0 auto",padding:isPhone?"0 12px":"0 20px"}}>
@@ -5307,6 +5334,8 @@ function MainApp({ user, onSignOut }) {
           </button>; })}
       </nav>}
     </div>
+    {moveOf&&<div style={{position:"relative",zIndex:1600}}><MovePartModal part={moveOf} parts={parts} lps={lps} actions={actions} onClose={()=>setMoveOf(null)} onOpenLabels={()=>setTab("binlabels")}/></div>}
+    </PartLocCtx.Provider>
   );
 }
 
