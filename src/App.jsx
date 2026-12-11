@@ -576,7 +576,8 @@ function useData() {
       const customerId=sold.id, customerName=sold.name;
       const id=newId("ORD");
       const st=d.shipTo||{};
-      await dbRun(_sb.from("orders").insert({id,order_type:"maintenance",customer_id:customerId,quote_number:d.quote||null,po_number:d.po||null,
+      const orderType=d.orderType==="manufacturing"?"manufacturing":"maintenance";
+      await dbRun(_sb.from("orders").insert({id,order_type:orderType,customer_id:customerId,quote_number:d.quote||null,po_number:d.po||null,
         project_name:d.projectName||null,notes:d.notes||null,status:"Open",created_by:getCurrentUser()?.id||null,
         ship_to_name:st.name||null,ship_to_attn:st.attn||null,ship_to_address:st.address||null,ship_to_city:st.city||null,ship_to_state:st.state||null,ship_to_zip:st.zip||null,ship_to_phone:st.phone||null,
         ship_date:d.shipDate||null,part_numbering:d.scheme,ship_to_customer_id:shipC.id}));
@@ -590,19 +591,19 @@ function useData() {
       const rows=d.lines.map((l,i)=>({order_id:id,list_type:d.listType,line_no:i+1,part_id:l.partId,qty:+l.qty,printed_no:l.no||null,printed_desc:l.desc||null,slip_date:d.slipDate||null,source_file:d.file?.name||null}));
       await dbRun(_sb.from("order_packing_lines").insert(rows));
       done.push(`${rows.length} packing-list lines`);
-      if(d.addDemand){
+      if(d.addDemand&&orderType==="maintenance"){
         await dbRun(_sb.from("maintenance_order_lines").insert(d.lines.map(l=>({order_id:id,line_type:"part",part_id:l.partId,qty:+l.qty,needed_by:d.shipDate||null,notes:`From sales order ${d.quote||""} line ${l.no}`.trim()}))));
         done.push("order-demand lines");
       }
       let lpId=null;
       if(d.createLp){
-        const {items}=buildOrderLpItems({id,order_type:"maintenance"},rows);
+        const {items}=buildOrderLpItems({id,order_type:orderType},rows);
         if(items.length){
           lpId=await createLP({type:"Outbound",destination:[customerName,d.projectName].filter(Boolean).join(" - ")||id,status:"Open",quote_number:d.quote,po_number:d.po,customer_id:customerId,order_id:id},items);
           done.push(`license plate ${lpId}`);
         }
       }
-      await logAudit("sales_order_import","order",id,{file:d.file?.name,quote:d.quote,po:d.po,part_numbering:d.scheme,lines:rows.length,customer_id:customerId,ship_to_customer_id:shipC.id,license_plate:lpId,pdf_saved:pdfSaved});
+      await logAudit("sales_order_import","order",id,{order_type:orderType,file:d.file?.name,quote:d.quote,po:d.po,part_numbering:d.scheme,lines:rows.length,customer_id:customerId,ship_to_customer_id:shipC.id,license_plate:lpId,pdf_saved:pdfSaved});
       await fetchAll();
       return {orderId:id,lpId,pdfSaved};
     }catch(e){
@@ -4582,11 +4583,19 @@ function OrderLpPanel({ order, lps, actions, disabled, packingCount=0, onOpenLp 
 }
 
 function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customers, orderLines, maintLines, vesselModels, controlLines, maintKits, kitLines, parts, actions, onClose, onOpenLp }) {
-  const [f,setF]=useState({customer_id:order.customer_id||"",quote_number:order.quote_number||"",po_number:order.po_number||"",project_name:order.project_name||"",notes:order.notes||"",status:order.status||"Open"});
+  const [f,setF]=useState({order_type:order.order_type||"manufacturing",customer_id:order.customer_id||"",quote_number:order.quote_number||"",po_number:order.po_number||"",project_name:order.project_name||"",notes:order.notes||"",status:order.status||"Open"});
   const [busy,run]=useRun();
   const set=(k)=>(e)=>setF(p=>({...p,[k]:e.target.value}));
   const isMaint=(order.order_type||"manufacturing")==="maintenance";
-  const dirty=["customer_id","quote_number","po_number","project_name","notes","status"].some(k=>(f[k]||"")!==(order[k]||(k==="status"?"Open":"")));
+  const dirty=["order_type","customer_id","quote_number","po_number","project_name","notes","status"].some(k=>(f[k]||"")!==(order[k]||(k==="status"?"Open":k==="order_type"?"manufacturing":"")));
+  // Lines of the current type are hidden (not deleted) after a type change, so say so before saving.
+  const typeChanged=f.order_type!==(order.order_type||"manufacturing");
+  const oldTypeLines=isMaint?maintLines.filter(l=>l.order_id===order.id).length:orderLines.filter(l=>l.order_id===order.id).length;
+  const typeLabel=t=>t==="maintenance"?"Maintenance":"Manufacturing";
+  function saveDetails(){
+    if(typeChanged&&oldTypeLines>0&&!window.confirm(`This order has ${oldTypeLines} ${isMaint?"purchase order":"vessel"} line(s). After changing it to ${typeLabel(f.order_type)} they are hidden on this order${isMaint?" but still count as demand in Replenishment":""}. Change the type anyway?`)) return;
+    run(()=>actions.updateOrder(order.id,{order_type:f.order_type,customer_id:f.customer_id||null,quote_number:f.quote_number||null,po_number:f.po_number||null,project_name:f.project_name||null,notes:f.notes||null,status:f.status}));
+  }
   return <Modal title={order.id} onClose={onClose}>
     <div style={{display:"grid",gap:14}}>
       <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
@@ -4600,6 +4609,10 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
         {order.ship_date&&<> · <b style={{color:C.navy}}>Ship date:</b> {fmtDate(order.ship_date)}</>}
       </div>}
       <div style={{display:"grid",gap:10,background:C.offWhite,borderRadius:8,padding:12}}>
+        <Sel label="Order type" value={f.order_type} onChange={set("order_type")}>
+          <option value="manufacturing">Manufacturing — vessel build (control lists)</option>
+          <option value="maintenance">Maintenance — customer purchase order (parts / kits)</option>
+        </Sel>
         <Sel label="Customer" value={f.customer_id} onChange={set("customer_id")}><option value="">Select customer…</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</Sel>
         <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:10}}>
           <Input label="Quote number" value={f.quote_number} onChange={set("quote_number")}/>
@@ -4610,7 +4623,7 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
         <Sel label="Order status" value={f.status} onChange={set("status")}><option>Open</option><option>Closed</option><option>Cancelled</option></Sel>
         <div style={{display:"flex",justifyContent:"space-between",gap:8}}>
           <Btn variant="danger" disabled={busy} onClick={()=>{if(window.confirm(`Delete order ${order.id} and all its lines?`))run(async()=>{await actions.deleteOrder(order.id);onClose();});}}>Delete order</Btn>
-          <Btn disabled={!dirty||busy} onClick={()=>run(()=>actions.updateOrder(order.id,{customer_id:f.customer_id||null,quote_number:f.quote_number||null,po_number:f.po_number||null,project_name:f.project_name||null,notes:f.notes||null,status:f.status}))}>{busy?"Saving…":dirty?"Save order details":"✓ Details saved"}</Btn>
+          <Btn disabled={!dirty||busy} onClick={saveDetails}>{busy?"Saving…":dirty?"Save order details":"✓ Details saved"}</Btn>
         </div>
         <div style={{fontSize:11,color:C.textLight,textAlign:"right"}}>This button saves the fields above. {isMaint?"Purchase order lines":"Vessel lines"} below save as soon as you add or change them.</div>
       </div>
@@ -4711,7 +4724,7 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
   const blankPick={mode:"new",id:"",form:addrToForm(null)};
   const [sold,setSold]=useState(blankPick);
   const [ship,setShip]=useState(blankPick);
-  const [hdr,setHdr]=useState({quote:"",po:"",projectName:"",shipDate:"",listType:"",notes:""});
+  const [hdr,setHdr]=useState({orderType:"maintenance",quote:"",po:"",projectName:"",shipDate:"",listType:"",notes:""});
   const [opts,setOpts]=useState({createLp:true,addDemand:true});
   useEffect(()=>{ let on=true; actions.getAppSetting(SO_OLD_KEY).then(v=>{ if(on&&v!=null){ setUseOld(!!v); setSavedDefault(!!v); } }).catch(()=>{}); return()=>{on=false;}; },[]);
   const scheme=useOld?"old":"new";
@@ -4726,8 +4739,8 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
       setFile(f); setDoc(r);
       setLines(matchSoLines(r.lines,parts,scheme,null));
       const listNames=packingSlipTypes.map(t=>t.name);
-      setHdr({quote:r.quote||"",po:r.po||"",projectName:projectFromFileName(f.name,r.quote),shipDate:toIsoDate(r.shipDate||r.slipDate),
-        listType:guessListType(`${r.title} ${f.name.replace(/_/g," ")}`,listNames)||(listNames.includes("Spare Parts")?"Spare Parts":""),notes:""});
+      setHdr(h=>({orderType:h.orderType,quote:r.quote||"",po:r.po||"",projectName:projectFromFileName(f.name,r.quote),shipDate:toIsoDate(r.shipDate||r.slipDate),
+        listType:guessListType(`${r.title} ${f.name.replace(/_/g," ")}`,listNames)||(listNames.includes("Spare Parts")?"Spare Parts":""),notes:""}));
       const sf=addrToForm(r.soldTo), tf=addrToForm(r.shipTo||r.soldTo);
       const pick=f=>{ const {exact}=customerMatches(customers,f); return exact?{mode:"existing",id:exact.id,form:f}:{mode:"new",id:"",form:f}; };
       setSold(pick(sf));
@@ -4763,7 +4776,7 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
       shipToSameAsSold:ship.mode==="same",
       shipToCustomer:ship.mode==="existing"?{id:ship.id}:{form:{...ship.form,name:ship.form.name.trim()}},
       shipTo:shipSnapshot(),
-      lines:inc,createLp:opts.createLp,addDemand:opts.addDemand});
+      lines:inc,createLp:opts.createLp,addDemand:hdr.orderType==="maintenance"&&opts.addDemand,orderType:hdr.orderType});
     if(!r.pdfSaved) alert("The order was created, but the PDF could not be saved with it. You can still use the order.");
     onCreated(r.orderId);
   }
@@ -4803,7 +4816,11 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
         <CustomerPick title="Ship To" hint="saved as its own customer record and linked to the order" customers={customers} value={ship} onChange={setShip} allowSame/>
 
         <div style={box}>
-          <div style={{fontWeight:800,fontSize:13,color:C.navy}}>Order <span style={{fontWeight:400,fontSize:11,color:C.textLight}}>created as a Maintenance order</span></div>
+          <div style={{fontWeight:800,fontSize:13,color:C.navy}}>Order</div>
+          <Sel label="Order type" value={hdr.orderType} onChange={setH("orderType")}>
+            <option value="maintenance">Maintenance — customer purchase order (parts / kits)</option>
+            <option value="manufacturing">Manufacturing — vessel build (control lists)</option>
+          </Sel>
           <div style={g2}><Input label="Quote number" value={hdr.quote} onChange={setH("quote")}/><Input label="Customer P.O. number" value={hdr.po} onChange={setH("po")}/></div>
           <div style={g2}><Input label="Project name" value={hdr.projectName} onChange={setH("projectName")}/><Input label="Ship date" type="date" value={hdr.shipDate} onChange={setH("shipDate")}/></div>
           <div style={g2}>
@@ -4843,7 +4860,9 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
 
         <div style={{display:"grid",gap:6,fontSize:13}}>
           <label><input type="checkbox" checked={opts.createLp} onChange={e=>setOpts(o=>({...o,createLp:e.target.checked}))}/> Create the license plate now (lines in PDF order; pick list sorts by bin)</label>
-          <label><input type="checkbox" checked={opts.addDemand} onChange={e=>setOpts(o=>({...o,addDemand:e.target.checked}))}/> Add the lines to order demand (Replenishment)</label>
+          {hdr.orderType==="maintenance"
+            ? <label><input type="checkbox" checked={opts.addDemand} onChange={e=>setOpts(o=>({...o,addDemand:e.target.checked}))}/> Add the lines to order demand (Replenishment)</label>
+            : <span style={{fontSize:12,color:C.textLight}}>Manufacturing orders get their demand from the vessels you add to the order, so these lines aren't added to Replenishment.</span>}
         </div>
         {problems.length>0&&<div style={{fontSize:12,color:C.red}}>{problems.slice(0,6).map((p,i)=><div key={i}>• {p}</div>)}{problems.length>6&&<div>…and {problems.length-6} more</div>}</div>}
         <div style={{display:"flex",justifyContent:"flex-end",gap:8}}>
