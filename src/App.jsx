@@ -744,6 +744,72 @@ function useData() {
     await dbRun(_sb.from("license_plates").update(changes).eq("id",lpId));
     await logAudit("lp_edit","license_plate",lpId,{before:{type:lp?.type,destination:lp?.destination,items:lp?.items},after:changes,...meta});
   }
+  // ── Substitute one part for another (e.g. an obsolete part replaced by its successor) ──
+  // With orderId: changes the order's packing-list lines and open part lines, then every license plate
+  // on the order that is still Open/Picking. With only lpId: changes that one license plate.
+  // Picked units of the old part go back to stock; the replacement can be picked straight away
+  // (pickNow) for the same quantity. Shipped / at-fabricator LPs are never touched, only reported.
+  async function substitutePart({orderId=null,lpId=null,fromPartId,toPartId,reason="",pickNow=false}){
+    if(!fromPartId||!toPartId) throw new Error("Choose the part to replace and its replacement.");
+    if(fromPartId===toPartId) throw new Error("The replacement is the same part.");
+    const toPart=parts.find(p=>p.id===toPartId);
+    if(!toPart) throw new Error(`Part ${toPartId} not found.`);
+    const summary={from:fromPartId,to:toPartId,reason:reason||null,packing_lines:0,maint_lines:0,lps:[],skipped_lps:[],returned:0,picked:0,pick_errors:[]};
+    if(orderId){
+      // Packing-list lines (these drive the LP for imported sales orders). Merge into an existing
+      // line of the replacement on the same list rather than making a duplicate.
+      const {data:pl}=await _sb.from("order_packing_lines").select("*").eq("order_id",orderId);
+      for(const l of (pl||[]).filter(x=>x.part_id===fromPartId)){
+        const twin=(pl||[]).find(x=>x.part_id===toPartId&&x.list_type===l.list_type);
+        if(twin){
+          await dbRun(_sb.from("order_packing_lines").update({qty:(+twin.qty||0)+(+l.qty||0)}).eq("id",twin.id));
+          await dbRun(_sb.from("order_packing_lines").delete().eq("id",l.id));
+        } else await dbRun(_sb.from("order_packing_lines").update({part_id:toPartId}).eq("id",l.id));
+        summary.packing_lines++;
+      }
+      const {data:ml}=await _sb.from("maintenance_order_lines").select("*").eq("order_id",orderId).eq("line_type","part").eq("part_id",fromPartId).neq("status","Cancelled");
+      for(const l of ml||[]){
+        await dbRun(_sb.from("maintenance_order_lines").update({part_id:toPartId,notes:[l.notes,`Replaces ${fromPartId}`].filter(Boolean).join(" · ")}).eq("id",l.id));
+        summary.maint_lines++;
+      }
+    }
+    const {data:plates}=orderId
+      ? await _sb.from("license_plates").select("id,status,items").eq("order_id",orderId)
+      : await _sb.from("license_plates").select("id,status,items").eq("id",lpId);
+    for(const lp of plates||[]){
+      const items=lp.items||[];
+      if(!items.some(i=>i.partId===fromPartId)) continue;
+      if(lp.status==="Cancelled") continue;
+      if(!lpIsPrep(lp.status)){ summary.skipped_lps.push({id:lp.id,status:lp.status}); continue; }
+      let next=[]; const toPick=[];
+      for(const it of items){
+        if(it.partId!==fromPartId){ next.push(it); continue; }
+        const picked=+it.picked||0;
+        if(picked>0&&!it.no_stock&&it.source!=="direct"){
+          await restoreStock(fromPartId,it.picks?.length?it.picks:[{supplierId:null,qty:picked}],lp.id,"lp_substitute");
+          summary.returned+=picked;
+        }
+        const twinIdx=next.findIndex(x=>x.partId===toPartId&&(x.list||"")===(it.list||""));
+        if(twinIdx>=0){ next[twinIdx]={...next[twinIdx],qty:(+next[twinIdx].qty||0)+(+it.qty||0)}; toPick.push({idx:twinIdx,qty:picked}); }
+        else {
+          const extra={list:it.list,box:it.box||"",substituted_from:fromPartId};
+          next.push(newLpLine(toPart,toPartId,it.qty,extra));
+          toPick.push({idx:next.length-1,qty:picked});
+        }
+      }
+      await dbRun(_sb.from("license_plates").update({items:next}).eq("id",lp.id));
+      await logAudit("lp_edit","license_plate",lp.id,{before:{items},after:{items:next},substitute:{from:fromPartId,to:toPartId,order_id:orderId,reason:reason||null}});
+      summary.lps.push(lp.id);
+      if(pickNow&&!toPart.directFrom) for(const t of toPick){
+        if(!(t.qty>0)) continue;
+        try{ next=await pickLpItem(lp.id,next,toPartId,t.qty,t.idx); summary.picked+=t.qty; }
+        catch(e){ summary.pick_errors.push(`${lp.id}: ${e.message||e}`); }
+      }
+    }
+    await logAudit("part_substitute",orderId?"order":"license_plate",orderId||lpId,summary);
+    await fetchAll();
+    return summary;
+  }
   async function addMfgBarcode(partId,supplierId,barcode,description){
     await _sb.from("mfg_barcodes").insert({part_id:partId,supplier_id:supplierId||null,barcode:barcode.trim(),description:description||null});
     await logAudit("barcode_add","part",partId,{barcode,supplier_id:supplierId});
@@ -1110,7 +1176,7 @@ function useData() {
     loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,movePart,addSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
       saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,assemblyLinesFor:(id)=>asmLines.filter(l=>l.assembly_part_id===id),updateListType,
       createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
-      saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,queueItemLabels,updateLabelQueue,removeLabelQueue}};
+      saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,substitutePart,queueItemLabels,updateLabelQueue,removeLabelQueue}};
 }
 
 // ─── Camera Scanner ───────────────────────────────────────────────────────────
@@ -3429,6 +3495,7 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
   useEffect(()=>{ if(!itemsTimer.current) setItems(lp.items||[]); },[lp.items]);
   const [addPartId,setAddPartId]=useState("");
   const [addQty,setAddQty]=useState(1);
+  const [subFrom,setSubFrom]=useState(null);   // part id being substituted (opens SubstitutePartModal)
   const [busy,setBusy]=useState(false);
   const [saveState,setSaveState]=useState({s:"idle",err:""});   // idle | pending | saving | saved | error
   async function persist(changes,meta={}){
@@ -3764,6 +3831,8 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
                 <BarcodeDisplay code={it.partId}/>
                 <div style={{fontWeight:700,fontSize:13,color:C.navy,marginTop:4}}>{p?.description||"—"}</div>
                 <div style={{fontSize:11,color:C.textLight,marginTop:2}}>{p?.category} · {p?.uom}{p?.location&&!isDirect(it)?` · 📍 ${p.location}`:""}</div>
+                {it.substituted_from&&<div style={{fontSize:11,color:C.amber,fontWeight:700,marginTop:2}}>⇄ Replaces {it.substituted_from}</div>}
+                {p&&!isActive(p)&&isPending&&<div style={{fontSize:11,color:C.red,fontWeight:700,marginTop:2}}>⚠ Inactive part. Use ⇄ to substitute its replacement.</div>}
                 {(it.list||it.box)&&<div style={{fontSize:11,color:C.textMid,marginTop:2}}>📋 {it.list}{it.box&&it.box!==it.list?` · ${it.box}`:""}</div>}
                 {isDirect(it)&&<div style={{marginTop:4,fontSize:12,color:C.amber,fontWeight:700}}>🚚 Ships direct from {it.supplier||"supplier"}{it.supplier_po?` · PO ${it.supplier_po}`:""}{it.direct_status?` · ${it.direct_status}`:""} <span style={{fontWeight:400,color:C.textLight}}>(not from TGO stock)</span></div>}
                 {hasChecklist&&<div style={{marginTop:6}}><button onClick={()=>toggleCheck(i)} style={{border:`1.5px solid ${it.checked?"#6FBF8E":C.border}`,background:it.checked?"#F1FAF4":C.white,color:it.checked?C.greenText:C.textMid,borderRadius:5,padding:"3px 10px",fontSize:12,fontWeight:700,cursor:"pointer"}}>{it.checked?"✓ Checked":"☐ Check off"}</button>{it.checked&&it.checked_by&&<span style={{fontSize:11,color:C.textLight,marginLeft:8}}>{it.checked_by}{it.checked_at?` · ${new Date(it.checked_at).toLocaleDateString()}`:""}</span>}</div>}
@@ -3795,6 +3864,7 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
                 </div>
                 {isPending&&<>
                   <button onClick={()=>updateQty(i,it.qty+1)} style={{width:28,height:28,borderRadius:4,border:`1px solid ${C.border}`,background:C.white,cursor:"pointer"}}>+</button>
+                  <button title="Substitute another part for this one" onClick={async()=>{ if(await flushItems()) setSubFrom(it.partId); }} style={{width:28,height:28,borderRadius:4,border:`1px solid ${C.border}`,background:C.white,cursor:"pointer",color:C.navy,fontSize:13}}>⇄</button>
                   <button onClick={()=>removeItem(i)} style={{width:28,height:28,borderRadius:4,border:`1px solid ${C.redBorder}`,background:C.white,cursor:"pointer",color:C.red,fontSize:13}}>✕</button>
                 </>}
               </div>
@@ -3802,6 +3872,8 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
           );
         })}
 
+        {subFrom&&<SubstitutePartModal order={lp.order_id?{id:lp.order_id}:null} lp={lp} fromChoices={[...new Set(items.map(i=>i.partId))]} defaultFrom={subFrom}
+          parts={parts} lps={lps.length?lps:[lp]} actions={actions} onClose={()=>setSubFrom(null)} onDone={t=>setPickMsg({ok:true,text:t.replace(/^✓ /,"")})}/>}
         {/* Add item — only when Pending */}
         {isPending&&availParts.length>0&&(
           <div style={{background:"#EBF2FA",border:"1px solid #9DC3E6",borderRadius:7,padding:12,marginTop:8,display:"flex",flexWrap:"wrap",gap:8,alignItems:"flex-end"}}>
@@ -4548,6 +4620,68 @@ function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actio
   </div>;
 }
 
+// Replace one part with another on an order (its packing lists, part lines and open LPs) or on one LP.
+// Typical use: the sales order called for an obsolete part and its successor ships instead.
+function SubstitutePartModal({ order=null, lp=null, fromChoices, defaultFrom="", parts, lps, actions, onClose, onDone }){
+  const [busy,run]=useRun();
+  const [from,setFrom]=useState(defaultFrom||(fromChoices.length===1?fromChoices[0]:""));
+  const [to,setTo]=useState("");
+  const fromPart=parts.find(p=>p.id===from), toPart=parts.find(p=>p.id===to);
+  const [reason,setReason]=useState("");
+  useEffect(()=>{ if(fromPart&&!isActive(fromPart)) setReason(r=>r||"Obsolete part replaced"); },[from]);
+  const scope=order?(lps||[]).filter(l=>l.order_id===order.id):(lp?[lp]:[]);
+  const hits=scope.filter(l=>l.status!=="Cancelled").map(l=>({l,lines:(l.items||[]).filter(i=>i.partId===from)})).filter(x=>x.lines.length>0);
+  const changeLps=hits.filter(x=>lpIsPrep(x.l.status));
+  const skipLps=hits.filter(x=>!lpIsPrep(x.l.status));
+  const pickedOld=changeLps.reduce((s,x)=>s+x.lines.reduce((t,i)=>t+(i.source!=="direct"&&!i.no_stock?(+i.picked||0):0),0),0);
+  const [pickNow,setPickNow]=useState(true);
+  const stockShort=toPart&&pickedOld>0&&(toPart.stock||0)<pickedOld;
+  const toChoices=parts.filter(p=>isActive(p)&&p.id!==from);
+  const label=id=>{const p=parts.find(x=>x.id===id); return `${id}${p?` · ${p.description}`:""}${p&&!isActive(p)?" (inactive)":""}`;};
+  async function go(){
+    const r=await actions.substitutePart({orderId:order?.id||null,lpId:order?null:lp?.id,fromPartId:from,toPartId:to,reason,pickNow:pickNow&&pickedOld>0});
+    const bits=[];
+    if(order) bits.push(`${r.packing_lines+r.maint_lines} order line${r.packing_lines+r.maint_lines===1?"":"s"} changed`);
+    if(r.lps.length) bits.push(`updated ${r.lps.join(", ")}`);
+    if(r.returned) bits.push(`${r.returned} × ${from} returned to stock`);
+    if(r.picked) bits.push(`${r.picked} × ${to} picked`);
+    let text=`✓ ${from} replaced by ${to}: ${bits.join("; ")||"nothing else to change"}.`;
+    if(r.skipped_lps.length) text+=` Not changed (already ${r.skipped_lps.map(s=>`${s.id} ${s.status}`).join(", ")}).`;
+    if(r.pick_errors.length) text+=` Could not pick the replacement: ${r.pick_errors.join("; ")}`;
+    onDone?.(text); onClose();
+  }
+  return <Modal title={order?`Substitute a part on ${order.id}`:`Substitute a part on ${lp?.id}`} onClose={onClose} width={560}>
+    <div style={{display:"grid",gap:12}}>
+      <Sel label="Part to replace" value={from} onChange={e=>setFrom(e.target.value)}>
+        <option value="">Choose…</option>
+        {fromChoices.map(id=><option key={id} value={id}>{label(id)}</option>)}
+      </Sel>
+      <Field label="Replace with">
+        <PartPicker parts={toChoices} value={to} onChange={setTo} placeholder="Search the replacement part…"/>
+      </Field>
+      {toPart&&<div style={{fontSize:12,color:C.textMid}}>{toPart.description} · {toPart.stock||0} {toPart.uom||""} in stock{toPart.location?` · 📍 ${toPart.location}`:""} <DirectShipNote part={toPart}/></div>}
+      <Input label="Reason (saved in the activity log)" value={reason} onChange={e=>setReason(e.target.value)} placeholder="e.g. 1/2&quot; obsolete, ship 1/4&quot;"/>
+      {from&&<div style={{background:C.offWhite,borderRadius:8,padding:10,fontSize:12,color:C.textMid,display:"grid",gap:4}}>
+        <b style={{color:C.navy}}>What changes</b>
+        {order&&<div>• This order's packing-list and part lines for {from} switch to {to||"the replacement"} (same quantity).</div>}
+        {changeLps.map(x=>{const pk=x.lines.reduce((t,i)=>t+(+i.picked||0),0); const q=x.lines.reduce((t,i)=>t+(+i.qty||0),0);
+          return <div key={x.l.id}>• {x.l.id} ({x.l.status}): {q} × {from} becomes {q} × {to||"the replacement"}{pk>0?`. ${pk} already picked go back to stock.`:"."}</div>;})}
+        {order&&changeLps.length===0&&<div>• No open license plate on this order has {from}.</div>}
+        {skipLps.map(x=><div key={x.l.id} style={{color:C.amber,fontWeight:700}}>⚠ {x.l.id} is {x.l.status} and will not be changed. If it went out with {from}, fix it there by hand.</div>)}
+      </div>}
+      {pickedOld>0&&<label style={{display:"flex",gap:8,alignItems:"center",fontSize:13}}>
+        <input type="checkbox" checked={pickNow} onChange={e=>setPickNow(e.target.checked)}/>
+        Pick {pickedOld} × {to||"the replacement"} into the license plate now (takes it out of stock)
+      </label>}
+      {pickNow&&stockShort&&<div style={{fontSize:12,color:C.red,fontWeight:700}}>⚠ Only {toPart.stock||0} of {to} in stock, so the pick will fail. The line will be left to pick later.</div>}
+      <div style={{display:"flex",justifyContent:"flex-end",gap:8}}>
+        <Btn variant="outline" onClick={onClose}>Cancel</Btn>
+        <Btn disabled={busy||!from||!toPart||from===to} onClick={()=>run(go)}>{busy?"Substituting…":"Substitute"}</Btn>
+      </div>
+    </div>
+  </Modal>;
+}
+
 function OrderLpPanel({ order, lps, actions, disabled, packingCount=0, onOpenLp }) {
   const [busy,run]=useRun();
   const [msg,setMsg]=useState(null);
@@ -4592,6 +4726,13 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
   const typeChanged=f.order_type!==(order.order_type||"manufacturing");
   const oldTypeLines=isMaint?maintLines.filter(l=>l.order_id===order.id).length:orderLines.filter(l=>l.order_id===order.id).length;
   const typeLabel=t=>t==="maintenance"?"Maintenance":"Manufacturing";
+  const [subOpen,setSubOpen]=useState(false);
+  const [subMsg,setSubMsg]=useState("");
+  const subChoices=[...new Set([
+    ...(packingLines||[]).filter(l=>l.order_id===order.id).map(l=>l.part_id),
+    ...maintLines.filter(l=>l.order_id===order.id&&l.line_type==="part"&&l.status!=="Cancelled").map(l=>l.part_id),
+    ...(lps||[]).filter(l=>l.order_id===order.id&&lpIsPrep(l.status)).flatMap(l=>(l.items||[]).map(i=>i.partId)),
+  ].filter(Boolean))].sort();
   function saveDetails(){
     if(typeChanged&&oldTypeLines>0&&!window.confirm(`This order has ${oldTypeLines} ${isMaint?"purchase order":"vessel"} line(s). After changing it to ${typeLabel(f.order_type)} they are hidden on this order${isMaint?" but still count as demand in Replenishment":""}. Change the type anyway?`)) return;
     run(()=>actions.updateOrder(order.id,{order_type:f.order_type,customer_id:f.customer_id||null,quote_number:f.quote_number||null,po_number:f.po_number||null,project_name:f.project_name||null,notes:f.notes||null,status:f.status}));
@@ -4629,6 +4770,11 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
       </div>
       <OrderPackingPanel order={order} packingLines={packingLines||[]} parts={parts} packingSlipTypes={packingSlipTypes||[]} actions={actions}/>
       <OrderLpPanel order={order} lps={lps||[]} actions={actions} onOpenLp={onOpenLp} packingCount={(packingLines||[]).filter(l=>l.order_id===order.id).length} disabled={(order.status||"Open")!=="Open"}/>
+      {subChoices.length>0&&<div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
+        <Btn variant="outline" disabled={busy} onClick={()=>setSubOpen(true)}>⇄ Substitute a part</Btn>
+        <span style={{fontSize:12,color:subMsg?C.greenText:C.textLight,fontWeight:subMsg?700:400,flex:"1 1 240px"}}>{subMsg||"Swap a part (e.g. an obsolete one) on this order and its open license plates. Picked stock is returned."}</span>
+      </div>}
+      {subOpen&&<SubstitutePartModal order={order} fromChoices={subChoices} parts={parts} lps={lps||[]} actions={actions} onClose={()=>setSubOpen(false)} onDone={setSubMsg}/>}
       <SectionTitle>{isMaint?"Purchase order lines":"Vessels on this order"}</SectionTitle>
       {isMaint
         ? <MaintenanceLines order={order} lines={maintLines.filter(l=>l.order_id===order.id)} parts={parts} maintKits={maintKits} kitLines={kitLines} actions={actions}/>
@@ -5818,7 +5964,7 @@ function AuditLogTab() {
     lp_create:"LP Created",lp_status:"LP Status",barcode_add:"Barcode Added",barcode_remove:"Barcode Removed",
     order_create:"Order Created",order_edit:"Order Edited",order_delete:"Order Deleted",
     order_line_add:"Vessel Added",order_line_edit:"Vessel Line Edited",order_line_delete:"Vessel Line Removed",
-    maint_line_add:"Maint. Line Added",maint_line_edit:"Maint. Line Edited",maint_line_delete:"Maint. Line Removed",
+    part_substitute:"Part Substituted",maint_line_add:"Maint. Line Added",maint_line_edit:"Maint. Line Edited",maint_line_delete:"Maint. Line Removed",
     vessel_model_add:"Vessel Model Added",vessel_model_edit:"Vessel Model Edited",vessel_model_delete:"Vessel Model Deleted",
     control_line_save:"Control List Line",control_line_delete:"Control List Line Removed",
     kit_add:"Kit Added",kit_edit:"Kit Edited",kit_delete:"Kit Deleted",kit_line_save:"Kit Line",kit_line_delete:"Kit Line Removed",
@@ -5830,7 +5976,7 @@ function AuditLogTab() {
     stock_adjust:"green",part_add:"blue",supplier_add:"blue",supplier_link:"navy",
     supplier_unlink:"red",lp_create:"amber",lp_status:"amber",barcode_add:"navy",barcode_remove:"red",
     order_create:"blue",order_edit:"blue",order_delete:"red",order_line_add:"blue",order_line_edit:"blue",order_line_delete:"red",
-    maint_line_add:"navy",maint_line_edit:"navy",maint_line_delete:"red",
+    part_substitute:"amber",maint_line_add:"navy",maint_line_edit:"navy",maint_line_delete:"red",
     vessel_model_add:"blue",vessel_model_edit:"blue",vessel_model_delete:"red",control_line_save:"navy",control_line_delete:"red",
     kit_add:"blue",kit_edit:"blue",kit_delete:"red",kit_line_save:"navy",kit_line_delete:"red",
     list_type_edit:"amber",procurement_save:"amber",po_create:"green",po_status:"amber",po_edit:"navy",po_delete:"red",
