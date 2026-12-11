@@ -2968,7 +2968,8 @@ function SuppliersTab({ suppliers, parts, actions }) {
     {showImport&&<CsvImportModal type="suppliers" actions={actions} existingRecords={suppliers} onClose={()=>setShowImport(false)}/>}
   </div>;
 }
-function InventoryTab({ parts:allParts, suppliers, replen, onOpenReplenishment }) {
+function InventoryTab({ parts:allParts, suppliers, replen, onOpenReplenishment, mfgBarcodes, supplierStock, actions, lps, onOpenLabels }) {
+  const [viewPart,setViewPart]=useState(null);
   const {byPart,result}=replen;
   // Inactive parts with stock still count as on hand; inactive at zero drop off.
   const parts=allParts.filter(p=>isActive(p)||+p.stock>0);
@@ -2999,7 +3000,9 @@ function InventoryTab({ parts:allParts, suppliers, replen, onOpenReplenishment }
       {view.map(p=>{
         const r=byPart.get(p.id); const st=statusOf(p);
         const qty=r?(r.firm_order_qty||r.order_qty):0;
-        return <div key={p.id} style={{background:C.white,border:`1.5px solid ${st.color==="red"?C.redBorder:C.border}`,borderRadius:7,padding:"12px 16px",display:"grid",gap:8}}>
+        const bdr=st.color==="red"?C.redBorder:C.border;
+        return <div key={p.id} onClick={()=>setViewPart(p)} title="Open part record" style={{background:C.white,border:`1.5px solid ${bdr}`,borderRadius:7,padding:"12px 16px",display:"grid",gap:8,cursor:"pointer",transition:"border-color .15s"}}
+          onMouseEnter={e=>{e.currentTarget.style.borderColor=C.amber;}} onMouseLeave={e=>{e.currentTarget.style.borderColor=bdr;}}>
           <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:10}}>
             <div style={{minWidth:0,flex:1}}>
               <div style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}><span style={{fontFamily:"monospace",fontSize:12,fontWeight:700,color:C.amber}}>{p.id}</span><Badge color={st.color}>{st.label}</Badge></div>
@@ -3012,7 +3015,7 @@ function InventoryTab({ parts:allParts, suppliers, replen, onOpenReplenishment }
               {r?.on_order>0&&num(r.on_order,"on order",C.greenText)}
             </div>
           </div>
-          {r&&(qty>0||r.flags.length>0)&&<div onClick={onOpenReplenishment} style={{cursor:"pointer",background:st.color==="red"?C.redLight:st.color==="amber"?C.warnBg:"#EBF2FA",border:`1px solid ${st.color==="red"?C.redBorder:st.color==="amber"?C.warnBdr:"#9DC3E6"}`,borderRadius:6,padding:"8px 12px",fontSize:12,color:C.navy,display:"flex",gap:10,flexWrap:"wrap",alignItems:"center"}}>
+          {r&&(qty>0||r.flags.length>0)&&<div onClick={e=>{e.stopPropagation();onOpenReplenishment();}} style={{cursor:"pointer",background:st.color==="red"?C.redLight:st.color==="amber"?C.warnBg:"#EBF2FA",border:`1px solid ${st.color==="red"?C.redBorder:st.color==="amber"?C.warnBdr:"#9DC3E6"}`,borderRadius:6,padding:"8px 12px",fontSize:12,color:C.navy,display:"flex",gap:10,flexWrap:"wrap",alignItems:"center"}}>
             <span style={{flex:1,minWidth:180}}>
               {qty>0?<><b>Order {qty} {p.uom||"EA"}</b>{r.order_by?` by ${fmtDate(r.order_by)}`:""}{r.need_by?` · needed ${fmtDate(r.need_by)}`:""}{r.supplier_id?` · ${supName(r.supplier_id)||r.supplier_id}`:" · no supplier set"}</>
                 :<b>{r.flags.includes("expedite_open_po")?`Open PO arrives ${r.po_late_days} day(s) late. Expedite it.`:"Short, but set to do not reorder."}</b>}
@@ -3024,6 +3027,7 @@ function InventoryTab({ parts:allParts, suppliers, replen, onOpenReplenishment }
       })}
       {view.length===0&&<div style={{textAlign:"center",padding:48,color:C.textLight}}>{filter==="needs"?"Nothing needs ordering right now.":"No parts match."}</div>}
     </div>
+    {viewPart&&<PartDetailModal lps={lps} onOpenLabels={onOpenLabels} replenByPart={byPart} part={viewPart} suppliers={suppliers} parts={allParts} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions} onClose={()=>setViewPart(null)}/>}
   </div>;
 }
 
@@ -5433,7 +5437,7 @@ function MainApp({ user, onSignOut }) {
           :tab==="parts"?<PartsTab partFocus={partFocus} onPartFocusDone={()=>setPartFocus(null)} lps={lps} onOpenLabels={()=>setTab("binlabels")} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions}/>
           :tab==="suppliers"?<SuppliersTab suppliers={suppliers} parts={parts} actions={actions}/>
           :tab==="customers"?<CustomersTab customers={customers} lps={lps} actions={actions}/>
-          :tab==="inventory"?<InventoryTab parts={parts} suppliers={suppliers} replen={replen} onOpenReplenishment={()=>setTab("replenish")}/>
+          :tab==="inventory"?<InventoryTab parts={parts} suppliers={suppliers} replen={replen} onOpenReplenishment={()=>setTab("replenish")} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions} lps={lps} onOpenLabels={()=>setTab("binlabels")}/>
           :tab==="lp"?<LicensePlatesTab fabricators={fabricators} lps={lps} supply={{orders,purchaseOrders,poLines}} parts={parts} customers={customers} packingSlipTypes={packingSlipTypes} mfgBarcodes={mfgBarcodes} actions={actions} focus={lpFocus} onFocusDone={()=>setLpFocus(null)} onOpenOrder={openOrder}/>
           :tab==="binlabels"?<BinLabelsTab parts={parts.filter(isActive)} allParts={parts} labelQueue={labelQueue} actions={actions} ui={{C,Btn,Input,Sel,SectionTitle}}/>
           :tab==="orders"?<OrdersTab packingLines={packingLines} packingSlipTypes={packingSlipTypes} lps={lps} orders={orders} orderLines={orderLines} maintLines={maintLines} customers={customers} vesselModels={vesselModels} controlLines={controlLines} maintKits={maintKits} kitLines={kitLines} parts={parts} actions={actions} focus={orderFocus} onFocusDone={()=>setOrderFocus(null)} onOpenLp={openLp}/>
