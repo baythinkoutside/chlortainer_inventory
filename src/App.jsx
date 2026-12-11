@@ -1089,7 +1089,7 @@ function useData() {
   return {fabricators,parts,suppliers,lps,labelQueue,mfgBarcodes,supplierStock,packingSlipTypes,customers,
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
     loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,movePart,addSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
-      saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,updateListType,
+      saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,assemblyLinesFor:(id)=>asmLines.filter(l=>l.assembly_part_id===id),updateListType,
       createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,queueItemLabels,updateLabelQueue,removeLabelQueue}};
 }
@@ -1514,12 +1514,20 @@ function StockCountForm({ part, actions, onDone, onCancel }){
   const [err,setErr]=useState("");
   const system=part.stock??0; const n=Math.max(0,Math.round(+counted||0)); const delta=n-system;
   const needNote=reason==="Other"||(delta!==0&&reason==="Correction");
+  // Assemblies: more complete units than the app shows usually means they were built here,
+  // so the components come out of loose stock (Build). Untick only if they arrived already built.
+  const comps=actions.assemblyLinesFor?.(part.id)||[];
+  const [builtHere,setBuiltHere]=useState(true);
+  const asBuild=comps.length>0&&delta>0&&builtHere;
   async function save(){
     if(counted===""||!Number.isFinite(+counted)){ setErr("Enter the counted quantity."); return; }
     if(needNote&&!note.trim()){ setErr("Add a note saying why."); return; }
     if(Math.abs(delta)>=Math.max(10,system)&&!window.confirm(`That changes ${part.id} by ${delta>0?"+":""}${delta} ${part.uom||"EA"}. Save it?`)) return;
     setBusy(true); setErr("");
-    try{ const r=await actions.countStock(part.id,n,{reason,note:note.trim()}); onDone?.(r); }
+    try{
+      if(asBuild){ await actions.buildAssembly(part.id,delta,{note:note.trim()||`Found ${n} on count, app had ${system}`}); onDone?.({before:system,counted:n,delta}); }
+      else { const r=await actions.countStock(part.id,n,{reason,note:note.trim()}); onDone?.(r); }
+    }
     catch(e){ setErr(e.message||String(e)); }
     setBusy(false);
   }
@@ -1540,6 +1548,10 @@ function StockCountForm({ part, actions, onDone, onCancel }){
     </Field>
     <Sel label="Reason" value={reason} onChange={e=>setReason(e.target.value)}>{STOCK_REASONS.map(r=><option key={r}>{r}</option>)}</Sel>
     <Input label={needNote?"Note (required)":"Note (optional)"} value={note} onChange={e=>setNote(e.target.value)} placeholder="e.g. 2 found in Rack 2"/>
+    {comps.length>0&&delta>0&&<label style={{display:"flex",gap:8,alignItems:"flex-start",fontSize:13,background:C.warnBg,border:`1px solid ${C.warnBdr}`,borderRadius:6,padding:"8px 10px",color:C.warnText}}>
+      <input type="checkbox" checked={builtHere} onChange={e=>setBuiltHere(e.target.checked)} style={{marginTop:2}}/>
+      <span>This is an assembly. The extra {delta} were built here, so take {comps.map(c=>`${+c.qty*delta} ${c.component_part_id}`).join(", ")} out of loose stock. Untick only if they arrived already built.</span>
+    </label>}
     {err&&<div style={{color:C.red,fontSize:13}}>⚠ {err}</div>}
     <div style={{display:"flex",gap:10}}>
       {onCancel&&<Btn variant="outline" style={{flex:1,justifyContent:"center",minHeight:48}} onClick={onCancel}>Cancel</Btn>}
