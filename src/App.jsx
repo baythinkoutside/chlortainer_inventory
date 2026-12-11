@@ -718,6 +718,24 @@ function useData() {
     if(status==="Cancelled"&&lp?.status!=="Cancelled") upd.items=await releasePicks(lpId,lp?.items);
     await dbRun(_sb.from("license_plates").update(upd).eq("id",lpId));
     await logAudit("lp_status","license_plate",lpId,{from:lp?.status,to:status,...meta});
+    if(lp?.order_id) await syncOrderClosed(lp.order_id,lpId,status);
+  }
+  // An order closes on its own once every license plate on it has shipped (or is cancelled, with
+  // at least one shipped). Moving a shipped LP back reopens an order that was closed this way.
+  async function syncOrderClosed(orderId,lpId,newStatus){
+    const order=orders.find(o=>o.id===orderId);
+    if(!order) return;
+    const out=s=>s==="Shipped"||s==="Delivered";
+    const onOrder=lps.filter(l=>l.order_id===orderId).map(l=>l.id===lpId?{...l,status:newStatus}:l);
+    const allOut=onOrder.length>0&&onOrder.every(l=>out(l.status)||l.status==="Cancelled")&&onOrder.some(l=>out(l.status));
+    const cur=order.status||"Open";
+    if(cur==="Open"&&allOut){
+      await dbRun(_sb.from("orders").update({status:"Closed"}).eq("id",orderId));
+      await logAudit("order_edit","order",orderId,{status:"Closed",auto:"all license plates shipped",license_plate:lpId});
+    } else if(cur==="Closed"&&!allOut&&!out(newStatus)&&newStatus!=="Cancelled"){
+      await dbRun(_sb.from("orders").update({status:"Open"}).eq("id",orderId));
+      await logAudit("order_edit","order",orderId,{status:"Open",auto:"license plate moved back from shipped",license_plate:lpId});
+    }
   }
   async function updateLP(lpId, changes, meta={}) {
     const lp=lps.find(l=>l.id===lpId);
