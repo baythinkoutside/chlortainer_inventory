@@ -313,6 +313,7 @@ function useData() {
   const [packingLines,setPackingLines]=useState([]);
   const [maintKits,setMaintKits]=useState([]);
   const [kitLines,setKitLines]=useState([]);
+  const [asmLines,setAsmLines]=useState([]);   // assembly bill of materials: assembly part -> component parts
   const [maintLines,setMaintLines]=useState([]);
   const [procurement,setProcurement]=useState([]);
   const [purchaseOrders,setPurchaseOrders]=useState([]);
@@ -372,6 +373,7 @@ function useData() {
     setPurchaseOrders(pos||[]);
     setPoLines(pols||[]);
     { const {data:lq}=await sb.from("label_queue").select("*").order("created_at"); setLabelQueue(lq||[]); }
+    { const {data:ac}=await sb.from("assembly_components").select("*").order("created_at"); setAsmLines(ac||[]); }
   };
 
   useEffect(()=>{
@@ -736,9 +738,9 @@ function useData() {
   // Adjust stock per supplier — updates supplier_stock rows then recalculates parts.stock total
   // Physical count: set on-hand to what was counted, with a reason. A shortfall comes off the
   // stock not tied to a supplier first, then the largest supplier rows; an overage stays unassigned.
-  async function countStock(partId, counted, {reason="Cycle count", note=""}={}){
-    counted=Math.max(0,Math.round(+counted));
-    if(!Number.isFinite(counted)) throw new Error("Enter the counted quantity.");
+  // Set a part's on-hand to a new total. A shortfall comes off the stock not tied to a
+  // supplier first, then the largest supplier rows; an overage stays unassigned.
+  async function setOnHand(partId, counted){
     const {data:pr,error}=await _sb.from("parts").select("stock").eq("id",partId).single();
     if(error) throw new Error(error.message);
     const before=pr?.stock||0; const delta=counted-before;
@@ -754,9 +756,78 @@ function useData() {
       }
     }
     await dbRun(_sb.from("parts").update({stock:counted}).eq("id",partId));
+    return {before,delta};
+  }
+  async function countStock(partId, counted, {reason="Cycle count", note=""}={}){
+    counted=Math.max(0,Math.round(+counted));
+    if(!Number.isFinite(counted)) throw new Error("Enter the counted quantity.");
+    const {before,delta}=await setOnHand(partId,counted);
     await logAudit("stock_adjust","part",partId,{from:before,to:counted,variance:delta,source:"count",reason,note:note||null});
     await fetchAll();
     return {before,counted,delta};
+  }
+
+  // ─── Assemblies ───────────────────────────────────────────────────────────
+  // An assembly is a normal part whose stock = complete built units. Its components are
+  // normal parts with their own loose stock. Build takes components out of loose stock and
+  // adds built units; break down puts the components back.
+  async function saveAssemblyLine(l){
+    if(l.assembly_part_id===l.component_part_id) throw new Error("An assembly can't contain itself.");
+    const row={assembly_part_id:l.assembly_part_id,component_part_id:l.component_part_id,qty:+l.qty};
+    if(!l.id){   // new line: next callout (position) number, kept stable for exploded-view drawings
+      const {data:ex}=await _sb.from("assembly_components").select("component_part_id,callout_no").eq("assembly_part_id",l.assembly_part_id);
+      if(!(ex||[]).some(r=>r.component_part_id===l.component_part_id)) row.callout_no=Math.max(0,...(ex||[]).map(r=>r.callout_no||0))+1;
+    }
+    await dbRun(_sb.from("assembly_components").upsert(row,{onConflict:"assembly_part_id,component_part_id"}));
+    await logAudit("assembly_line_save","part",l.assembly_part_id,{component:l.component_part_id,qty:+l.qty}); await fetchAll();
+  }
+  async function deleteAssemblyLine(line){
+    await dbRun(_sb.from("assembly_components").delete().eq("id",line.id));
+    await logAudit("assembly_line_delete","part",line.assembly_part_id,{component:line.component_part_id}); await fetchAll();
+  }
+  async function buildAssembly(asmId, units, {note=""}={}){
+    units=Math.round(+units);
+    if(!(units>0)) throw new Error("Enter how many assemblies to build.");
+    const {data:bom,error}=await _sb.from("assembly_components").select("component_part_id,qty").eq("assembly_part_id",asmId);
+    if(error) throw new Error(error.message);
+    if(!bom?.length) throw new Error("Add the assembly's components first.");
+    const {data:rows}=await _sb.from("parts").select("id,stock").in("id",[asmId,...bom.map(b=>b.component_part_id)]);
+    const stockOf=id=>(rows||[]).find(r=>r.id===id)?.stock||0;
+    const short=bom.filter(b=>stockOf(b.component_part_id)<b.qty*units)
+      .map(b=>`${b.component_part_id}: need ${b.qty*units}, have ${stockOf(b.component_part_id)}`);
+    if(short.length) throw new Error("Not enough parts to build "+units+":\n"+short.join("\n"));
+    const used=[];
+    for(const b of bom){
+      const from=stockOf(b.component_part_id), to=from-Math.ceil(b.qty*units);
+      await setOnHand(b.component_part_id,to);
+      await logAudit("stock_adjust","part",b.component_part_id,{from,to,variance:to-from,source:"assembly_build",reason:"Used in assembly",note:`${units} x ${asmId}`});
+      used.push({part_id:b.component_part_id,qty:from-to});
+    }
+    const aFrom=stockOf(asmId);
+    await dbRun(_sb.from("parts").update({stock:aFrom+units}).eq("id",asmId));
+    await logAudit("assembly_build","part",asmId,{from:aFrom,to:aFrom+units,units,components:used,note:note||null});
+    await fetchAll();
+  }
+  async function breakDownAssembly(asmId, units, {note=""}={}){
+    units=Math.round(+units);
+    if(!(units>0)) throw new Error("Enter how many assemblies to break down.");
+    const {data:bom,error}=await _sb.from("assembly_components").select("component_part_id,qty").eq("assembly_part_id",asmId);
+    if(error) throw new Error(error.message);
+    if(!bom?.length) throw new Error("This assembly has no components listed.");
+    const {data:rows}=await _sb.from("parts").select("id,stock").in("id",[asmId,...bom.map(b=>b.component_part_id)]);
+    const stockOf=id=>(rows||[]).find(r=>r.id===id)?.stock||0;
+    const aFrom=stockOf(asmId);
+    if(aFrom<units) throw new Error(`Only ${aFrom} built ${asmId} on hand.`);
+    await setOnHand(asmId,aFrom-units);
+    const back=[];
+    for(const b of bom){
+      const from=stockOf(b.component_part_id), add=Math.floor(b.qty*units);
+      await dbRun(_sb.from("parts").update({stock:from+add}).eq("id",b.component_part_id));
+      await logAudit("stock_adjust","part",b.component_part_id,{from,to:from+add,variance:add,source:"assembly_breakdown",reason:"Returned from assembly",note:`${units} x ${asmId}`});
+      back.push({part_id:b.component_part_id,qty:add});
+    }
+    await logAudit("assembly_breakdown","part",asmId,{from:aFrom,to:aFrom-units,units,components:back,note:note||null});
+    await fetchAll();
   }
   async function adjustSupplierStock(partId, adjustments, {reason="Correction", note=""}={}) {
     const {data:pr}=await _sb.from("parts").select("stock").eq("id",partId).single();
@@ -1016,9 +1087,9 @@ function useData() {
   }
 
   return {fabricators,parts,suppliers,lps,labelQueue,mfgBarcodes,supplierStock,packingSlipTypes,customers,
-    vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,maintLines,procurement,purchaseOrders,poLines,
+    vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
     loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,movePart,addSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
-      saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,updateListType,
+      saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,assemblyLinesFor:(id)=>asmLines.filter(l=>l.assembly_part_id===id),updateListType,
       createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,queueItemLabels,updateLabelQueue,removeLabelQueue}};
 }
@@ -1443,12 +1514,20 @@ function StockCountForm({ part, actions, onDone, onCancel }){
   const [err,setErr]=useState("");
   const system=part.stock??0; const n=Math.max(0,Math.round(+counted||0)); const delta=n-system;
   const needNote=reason==="Other"||(delta!==0&&reason==="Correction");
+  // Assemblies: more complete units than the app shows usually means they were built here,
+  // so the components come out of loose stock (Build). Untick only if they arrived already built.
+  const comps=actions.assemblyLinesFor?.(part.id)||[];
+  const [builtHere,setBuiltHere]=useState(true);
+  const asBuild=comps.length>0&&delta>0&&builtHere;
   async function save(){
     if(counted===""||!Number.isFinite(+counted)){ setErr("Enter the counted quantity."); return; }
     if(needNote&&!note.trim()){ setErr("Add a note saying why."); return; }
     if(Math.abs(delta)>=Math.max(10,system)&&!window.confirm(`That changes ${part.id} by ${delta>0?"+":""}${delta} ${part.uom||"EA"}. Save it?`)) return;
     setBusy(true); setErr("");
-    try{ const r=await actions.countStock(part.id,n,{reason,note:note.trim()}); onDone?.(r); }
+    try{
+      if(asBuild){ await actions.buildAssembly(part.id,delta,{note:note.trim()||`Found ${n} on count, app had ${system}`}); onDone?.({before:system,counted:n,delta}); }
+      else { const r=await actions.countStock(part.id,n,{reason,note:note.trim()}); onDone?.(r); }
+    }
     catch(e){ setErr(e.message||String(e)); }
     setBusy(false);
   }
@@ -1469,6 +1548,10 @@ function StockCountForm({ part, actions, onDone, onCancel }){
     </Field>
     <Sel label="Reason" value={reason} onChange={e=>setReason(e.target.value)}>{STOCK_REASONS.map(r=><option key={r}>{r}</option>)}</Sel>
     <Input label={needNote?"Note (required)":"Note (optional)"} value={note} onChange={e=>setNote(e.target.value)} placeholder="e.g. 2 found in Rack 2"/>
+    {comps.length>0&&delta>0&&<label style={{display:"flex",gap:8,alignItems:"flex-start",fontSize:13,background:C.warnBg,border:`1px solid ${C.warnBdr}`,borderRadius:6,padding:"8px 10px",color:C.warnText}}>
+      <input type="checkbox" checked={builtHere} onChange={e=>setBuiltHere(e.target.checked)} style={{marginTop:2}}/>
+      <span>This is an assembly. The extra {delta} were built here, so take {comps.map(c=>`${+c.qty*delta} ${c.component_part_id}`).join(", ")} out of loose stock. Untick only if they arrived already built.</span>
+    </label>}
     {err&&<div style={{color:C.red,fontSize:13}}>⚠ {err}</div>}
     <div style={{display:"flex",gap:10}}>
       {onCancel&&<Btn variant="outline" style={{flex:1,justifyContent:"center",minHeight:48}} onClick={onCancel}>Cancel</Btn>}
@@ -2272,7 +2355,7 @@ function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, reple
         </div>
         <Input label="Description" value={form.description} onChange={e=>setForm(f=>({...f,description:e.target.value}))} placeholder="e.g. HDPE Containment Body"/>
         <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:12}}>
-          <Sel label="Category" value={form.category} onChange={e=>setForm(f=>({...f,category:e.target.value}))}>{["Containment","Seals & Gaskets","Valves","Instrumentation","Filtration","Hardware","Other"].map(c=><option key={c}>{c}</option>)}</Sel>
+          <Sel label="Category" value={form.category} onChange={e=>setForm(f=>({...f,category:e.target.value}))}>{["Containment","Seals & Gaskets","Valves","Instrumentation","Filtration","Hardware","Special Order","Other"].map(c=><option key={c}>{c}</option>)}</Sel>
           <Sel label="UOM" value={form.uom} onChange={e=>setForm(f=>({...f,uom:e.target.value}))}>{["EA","LB","FT","M","L","KG","PKG"].map(u=><option key={u}>{u}</option>)}</Sel>
         </div>
         <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:12}}>
@@ -4024,7 +4107,73 @@ function ControlListImportModal({ vesselModels, controlLines, parts, packingSlip
   </Modal>;
 }
 
-function ControlListsTab({ vesselModels, controlLines, maintKits, kitLines, parts, packingSlipTypes, actions }) {
+// Assemblies: a part built from other parts (e.g. Nitrogen Operating Line). The assembly's own
+// stock is complete built units; each component keeps its own loose stock.
+function assemblyBuildable(asmId, asmLines, parts){
+  const bom=asmLines.filter(l=>l.assembly_part_id===asmId);
+  if(!bom.length) return 0;
+  return Math.min(...bom.map(l=>Math.floor((+parts.find(p=>p.id===l.component_part_id)?.stock||0)/(+l.qty||1))));
+}
+function AssembliesView({ asmLines, parts, actions }){
+  const asmIds=[...new Set(asmLines.map(l=>l.assembly_part_id))];
+  const [asmId,setAsmId]=useState(null);
+  const [adding,setAdding]=useState(false);
+  const [newId,setNewId]=useState("");
+  const [units,setUnits]=useState(1);
+  const [busy,run]=useRun();
+  const list=[...new Set([...asmIds,...(asmId?[asmId]:[])])].map(id=>parts.find(p=>p.id===id)||{id,description:"(missing part)"});
+  const asm=asmId?parts.find(p=>p.id===asmId):null;
+  const lines=asmLines.filter(l=>l.assembly_part_id===asmId).map(l=>({...l,part_id:l.component_part_id}))
+    .sort((a,b)=>(a.callout_no??1e9)-(b.callout_no??1e9));
+  const buildable=asm?assemblyBuildable(asm.id,asmLines,parts):0;
+  const usedIn=id=>asmLines.filter(l=>l.component_part_id===id).map(l=>l.assembly_part_id);
+  return <div style={{display:"flex",gap:18,flexWrap:"wrap",alignItems:"flex-start"}}>
+    <div style={{flex:"1 1 220px",maxWidth:300}}>
+      <Btn style={{width:"100%",justifyContent:"center",marginBottom:10}} onClick={()=>setAdding(true)}>+ New Assembly</Btn>
+      {adding&&<div style={{background:C.white,border:`1.5px solid ${C.border}`,borderRadius:8,padding:10,marginBottom:10}}>
+        <div style={{fontSize:11,color:C.textLight,marginBottom:6}}>Pick the part that stands for the complete assembly.</div>
+        <PartPicker parts={parts} value={newId} onChange={setNewId}/>
+        <div style={{display:"flex",gap:6,marginTop:8}}>
+          <Btn disabled={!parts.some(p=>p.id===newId)} onClick={()=>{setAsmId(newId);setNewId("");setAdding(false);}}>Use part</Btn>
+          <Btn variant="outline" onClick={()=>{setAdding(false);setNewId("");}}>Cancel</Btn>
+        </div>
+      </div>}
+      {list.map(p=><button key={p.id} onClick={()=>setAsmId(p.id)} style={{display:"block",width:"100%",textAlign:"left",background:asmId===p.id?C.navy:C.white,color:asmId===p.id?C.white:C.navy,border:`1.5px solid ${asmId===p.id?C.navy:C.border}`,borderRadius:7,padding:"10px 12px",marginBottom:8,cursor:"pointer"}}>
+        <div style={{fontWeight:800,fontSize:13}}>{p.id} — {p.description}</div>
+        <div style={{fontSize:11,opacity:.75,marginTop:2}}>{+p.stock||0} built · {asmLines.filter(l=>l.assembly_part_id===p.id).length} component(s) · can build {assemblyBuildable(p.id,asmLines,parts)}</div>
+      </button>)}
+      {list.length===0&&!adding&&<div style={{fontSize:12,color:C.textLight,textAlign:"center",padding:20}}>None yet.</div>}
+    </div>
+    <div style={{flex:"3 1 360px",minWidth:0}}>
+      {!asm&&<div style={{textAlign:"center",padding:48,color:C.textLight}}>Select an assembly to edit its components and build or break down units, or create one.</div>}
+      {asm&&<>
+        <div style={{background:C.white,border:`1.5px solid ${C.border}`,borderRadius:8,padding:14,marginBottom:12}}>
+          <div style={{fontWeight:800,fontSize:15,color:C.navy}}>{asm.id} — {asm.description} {asm.active===false&&<InactiveTag p={asm}/>}</div>
+          <div style={{display:"flex",gap:18,flexWrap:"wrap",fontSize:13,marginTop:8}}>
+            <span><strong>{+asm.stock||0}</strong> complete on hand</span>
+            <span><strong>{buildable}</strong> more can be built from loose parts</span>
+            {asm.location&&<span style={{color:C.textLight}}>Bin {asm.location}</span>}
+          </div>
+          <div style={{display:"flex",gap:8,marginTop:12,alignItems:"center",flexWrap:"wrap"}}>
+            <input type="number" min="1" step="1" value={units} onChange={e=>setUnits(e.target.value)} style={{...inputStyle,width:70,textAlign:"center",fontFamily:"monospace",fontWeight:700}}/>
+            <Btn disabled={busy||!lines.length||!(+units>0)} onClick={()=>{ if(window.confirm(`Build ${units} x ${asm.id}? This takes the components out of loose stock.`)) run(()=>actions.buildAssembly(asm.id,units)); }}>🔧 Build</Btn>
+            <Btn variant="outline" disabled={busy||!lines.length||!(+units>0)||(+asm.stock||0)<+units} onClick={()=>{ if(window.confirm(`Break down ${units} x ${asm.id}? The components go back into loose stock.`)) run(()=>actions.breakDownAssembly(asm.id,units)); }}>↩ Break down</Btn>
+          </div>
+        </div>
+        <LineEditor title="Components" subtitle="Loose parts used to build one complete assembly" lines={lines} parts={parts.filter(p=>p.id!==asm.id)} qtyLabel="per assembly"
+          onAdd={(partId,qty)=>actions.saveAssemblyLine({assembly_part_id:asm.id,component_part_id:partId,qty})}
+          onQty={(l,v)=>actions.saveAssemblyLine({assembly_part_id:l.assembly_part_id,component_part_id:l.component_part_id,qty:v})}
+          onRemove={actions.deleteAssemblyLine}/>
+        {lines.length>0&&<div style={{fontSize:12,color:C.textMid}}>
+          {lines.map(l=>{ const p=parts.find(x=>x.id===l.component_part_id); const other=usedIn(l.component_part_id).filter(x=>x!==asm.id);
+            return <div key={l.id} style={{padding:"2px 0"}}>{l.callout_no!=null&&<span style={{display:"inline-block",minWidth:28,fontWeight:800,color:C.navy}}>#{l.callout_no}</span>}<span style={{fontFamily:"monospace",color:C.amber,fontWeight:700}}>{l.component_part_id}</span> loose on hand: <strong>{+p?.stock||0}</strong>{p?.active===false&&" (inactive)"}{other.length>0&&<span style={{color:C.textLight}}> · also used in {other.join(", ")}</span>}</div>; })}
+        </div>}
+      </>}
+    </div>
+  </div>;
+}
+
+function ControlListsTab({ vesselModels, controlLines, maintKits, kitLines, asmLines=[], parts, packingSlipTypes, actions }) {
   const [view,setView]=useState("models");
   const [modelId,setModelId]=useState(null);
   const [kitId,setKitId]=useState(null);
@@ -4046,7 +4195,7 @@ function ControlListsTab({ vesselModels, controlLines, maintKits, kitLines, part
 
   return <div>
     <div style={{display:"flex",gap:10,alignItems:"flex-start",flexWrap:"wrap",justifyContent:"space-between"}}>
-      <SubTabs value={view} onChange={v=>{setView(v);setShowNew(false);}} items={[["models","🚢 Vessel Models"],["kits","🧰 Maintenance Kits"],["picktime","⏱ Pick Time"]]}/>
+      <SubTabs value={view} onChange={v=>{setView(v);setShowNew(false);}} items={[["models","🚢 Vessel Models"],["kits","🧰 Maintenance Kits"],["assemblies","🔩 Assemblies"],["picktime","⏱ Pick Time"]]}/>
       {view==="models"&&<Btn variant="outline" onClick={()=>setShowImport(true)}>📂 Import CSV</Btn>}
     </div>
     {showImport&&<ControlListImportModal vesselModels={vesselModels} controlLines={controlLines} parts={parts} packingSlipTypes={packingSlipTypes} actions={actions} onClose={()=>setShowImport(false)}/>}
@@ -4079,6 +4228,8 @@ function ControlListsTab({ vesselModels, controlLines, maintKits, kitLines, part
         </>}
       </div>
     </div>}
+
+    {view==="assemblies"&&<AssembliesView asmLines={asmLines} parts={parts} actions={actions}/>}
 
     {view==="picktime"&&<div style={{maxWidth:560}}>
       <div style={{background:C.warnBg,border:`1px solid ${C.warnBdr}`,borderRadius:8,padding:"10px 14px",fontSize:12,color:C.warnText,marginBottom:14}}>
@@ -5191,7 +5342,7 @@ function MainApp({ user, onSignOut }) {
   const openLp=(id,pick=false)=>{ setLpFocus({id,pick}); setTab("lp"); };
   const openOrder=(id)=>{ setOrderFocus({id}); setTab("orders"); };
   const {fabricators,parts,suppliers,lps,labelQueue,mfgBarcodes,supplierStock,packingSlipTypes,customers,
-    vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,maintLines,procurement,purchaseOrders,poLines,
+    vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
     loading,error,actions}=useData();
   const replen=useReplenishmentForecast({parts,procurement,controlLines,packingSlipTypes,purchaseOrders,poLines,kitLines,orderLines,maintLines,orders});
   const alerts=replen.toOrderNow;   // parts to order now: same count as Replenishment's Late + Order soon
@@ -5290,7 +5441,7 @@ function MainApp({ user, onSignOut }) {
           :tab==="lp"?<LicensePlatesTab fabricators={fabricators} lps={lps} supply={{orders,purchaseOrders,poLines}} parts={parts} customers={customers} packingSlipTypes={packingSlipTypes} mfgBarcodes={mfgBarcodes} actions={actions} focus={lpFocus} onFocusDone={()=>setLpFocus(null)} onOpenOrder={openOrder}/>
           :tab==="binlabels"?<BinLabelsTab parts={parts.filter(isActive)} allParts={parts} labelQueue={labelQueue} actions={actions} ui={{C,Btn,Input,Sel,SectionTitle}}/>
           :tab==="orders"?<OrdersTab packingLines={packingLines} packingSlipTypes={packingSlipTypes} lps={lps} orders={orders} orderLines={orderLines} maintLines={maintLines} customers={customers} vesselModels={vesselModels} controlLines={controlLines} maintKits={maintKits} kitLines={kitLines} parts={parts} actions={actions} focus={orderFocus} onFocusDone={()=>setOrderFocus(null)} onOpenLp={openLp}/>
-          :tab==="controllists"?<ControlListsTab vesselModels={vesselModels} controlLines={controlLines} maintKits={maintKits} kitLines={kitLines} parts={parts} packingSlipTypes={packingSlipTypes} actions={actions}/>
+          :tab==="controllists"?<ControlListsTab vesselModels={vesselModels} controlLines={controlLines} maintKits={maintKits} kitLines={kitLines} asmLines={asmLines} parts={parts} packingSlipTypes={packingSlipTypes} actions={actions}/>
           :tab==="replenish"?<ReplenishmentTab parts={parts} suppliers={suppliers} orders={orders} orderLines={orderLines} controlLines={controlLines} packingSlipTypes={packingSlipTypes} maintLines={maintLines} kitLines={kitLines} procurement={procurement} purchaseOrders={purchaseOrders} poLines={poLines} actions={actions}/>
           :tab==="pos"?<PurchaseOrdersTab purchaseOrders={purchaseOrders} poLines={poLines} suppliers={suppliers} parts={parts} actions={actions}/>
           :tab==="audit"?<AuditLogTab/>
