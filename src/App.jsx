@@ -3,6 +3,7 @@ import { useState, useEffect, useRef, useMemo, useId, Component } from "react";
 import { forecast, FIRM_STATUSES } from "./replenishment.js";
 import BinLabelsTab, { LP_LABEL_SIZES, lpBoxes, printLpLabels } from "./BinLabels.jsx";
 import { parseSlip, guessListType, matchPart, matchPartScheme, similarity } from "./slipParser.js";
+import { exportInventoryWorkbook } from "./inventoryExport.js";
 
 // ─── Supabase via CDN ─────────────────────────────────────────────────────────
 const STORAGE_KEY = "chlortainer_sb_config";
@@ -3060,7 +3061,8 @@ function SuppliersTab({ suppliers, parts, actions }) {
     {showImport&&<CsvImportModal type="suppliers" actions={actions} existingRecords={suppliers} onClose={()=>setShowImport(false)}/>}
   </div>;
 }
-function InventoryTab({ parts:allParts, suppliers, replen, onOpenReplenishment, mfgBarcodes, supplierStock, actions, lps, onOpenLabels }) {
+function InventoryTab({ parts:allParts, suppliers, replen, onOpenReplenishment, mfgBarcodes, supplierStock, actions, lps, onOpenLabels, isAdmin=false, orders=[], packingLines=[], userEmail }) {
+  const [exporting,setExporting]=useState(false);
   const [viewPart,setViewPart]=useState(null);
   const {byPart,result}=replen;
   // Inactive parts with stock still count as on hand; inactive at zero drop off.
@@ -3074,6 +3076,18 @@ function InventoryTab({ parts:allParts, suppliers, replen, onOpenReplenishment, 
   const view=parts.filter(p=>(filter==="all"||(filter==="needs"?needs(p):!(p.stock>0)))&&partMatchesSearch(p,search))
     .sort((a,b)=>(rank[statusOf(a).color]-rank[statusOf(b).color])||(String(a.location||"~").localeCompare(String(b.location||"~")))||a.id.localeCompare(b.id));
   const supName=id=>suppliers.find(s=>s.id===id)?.name;
+  const FILTER_LABELS={needs:"Needs ordering",out:"Out of stock",all:"All parts"};
+  // Admin only: download the parts shown under the selected filter (and search) as an Excel workbook.
+  async function exportWorkbook(){
+    if(!isAdmin||exporting) return;
+    setExporting(true);
+    try{
+      const res=await exportInventoryWorkbook({sb:_sb,parts:view,filterKey:filter,filterLabel:FILTER_LABELS[filter],search:search.trim(),
+        suppliers,replenByPart:byPart,statusOf,orders,packingLines,lps,userEmail});
+      logAudit("inventory_export","part",filter,{filter:FILTER_LABELS[filter],rows:res.rows,search:search.trim()||null,file:res.fileName});
+    }catch(e){ alert("Export failed: "+(e.message||e)); }
+    setExporting(false);
+  }
   const chip=(k,label)=><button key={k} onClick={()=>setFilter(k)} style={{border:`1.5px solid ${filter===k?C.navy:C.border}`,background:filter===k?C.navy:C.white,color:filter===k?"#fff":C.navy,
     borderRadius:16,padding:"6px 12px",fontSize:12,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>{label} <span style={{opacity:.7}}>{counts[k]}</span></button>;
   const num=(v,l,color)=><div style={{textAlign:"right",minWidth:54}}><div style={{fontFamily:"monospace",fontSize:18,fontWeight:700,color:color||C.navy}}>{v}</div><div style={{fontSize:10,color:C.textLight}}>{l}</div></div>;
@@ -3085,8 +3099,13 @@ function InventoryTab({ parts:allParts, suppliers, replen, onOpenReplenishment, 
     <div style={{display:"flex",gap:10,marginBottom:10,flexWrap:"wrap"}}>
       <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search part no., old no. or description…" style={{...inputStyle,flex:"1 1 220px"}}/>
     </div>
-    <div style={{display:"flex",gap:6,marginBottom:14,overflowX:"auto",paddingBottom:2}}>
-      {chip("needs","Needs ordering")}{chip("out","Out of stock")}{chip("all","All parts")}
+    <div style={{display:"flex",gap:6,marginBottom:14,alignItems:"center",flexWrap:"wrap"}}>
+      <div style={{display:"flex",gap:6,overflowX:"auto",paddingBottom:2,flex:"1 1 auto"}}>
+        {chip("needs","Needs ordering")}{chip("out","Out of stock")}{chip("all","All parts")}
+      </div>
+      {isAdmin&&<Btn variant="outline" style={{padding:"6px 12px",fontSize:12}} disabled={exporting||view.length===0} onClick={exportWorkbook}>
+        {exporting?"Building workbook…":`⬇ Export workbook (${view.length})`}
+      </Btn>}
     </div>
     <div style={{display:"grid",gap:10}}>
       {view.map(p=>{
@@ -5643,7 +5662,7 @@ function MainApp({ user, onSignOut }) {
           :tab==="parts"?<PartsTab partFocus={partFocus} onPartFocusDone={()=>setPartFocus(null)} lps={lps} onOpenLabels={()=>setTab("binlabels")} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions}/>
           :tab==="suppliers"?<SuppliersTab suppliers={suppliers} parts={parts} actions={actions}/>
           :tab==="customers"?<CustomersTab customers={customers} lps={lps} actions={actions}/>
-          :tab==="inventory"?<InventoryTab parts={parts} suppliers={suppliers} replen={replen} onOpenReplenishment={()=>setTab("replenish")} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions} lps={lps} onOpenLabels={()=>setTab("binlabels")}/>
+          :tab==="inventory"?<InventoryTab parts={parts} suppliers={suppliers} replen={replen} onOpenReplenishment={()=>setTab("replenish")} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions} lps={lps} onOpenLabels={()=>setTab("binlabels")} isAdmin={isAdmin} orders={orders} packingLines={packingLines} userEmail={user?.email}/>
           :tab==="lp"?<LicensePlatesTab fabricators={fabricators} lps={lps} supply={{orders,purchaseOrders,poLines}} parts={parts} customers={customers} packingSlipTypes={packingSlipTypes} mfgBarcodes={mfgBarcodes} actions={actions} focus={lpFocus} onFocusDone={()=>setLpFocus(null)} onOpenOrder={openOrder}/>
           :tab==="binlabels"?<BinLabelsTab parts={parts.filter(isActive)} allParts={parts} labelQueue={labelQueue} actions={actions} ui={{C,Btn,Input,Sel,SectionTitle}}/>
           :tab==="orders"?<OrdersTab packingLines={packingLines} packingSlipTypes={packingSlipTypes} lps={lps} orders={orders} orderLines={orderLines} maintLines={maintLines} customers={customers} vesselModels={vesselModels} controlLines={controlLines} maintKits={maintKits} kitLines={kitLines} parts={parts} actions={actions} focus={orderFocus} onFocusDone={()=>setOrderFocus(null)} onOpenLp={openLp}/>

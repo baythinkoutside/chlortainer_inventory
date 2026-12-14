@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@zxing/library": "^0.21.3",
+    "exceljs": "^4.4.0",
     "jsbarcode": "^3.11.6",
     "pdfjs-dist": "^4.10.38",
     "qrcode-generator": "^1.4.4",
