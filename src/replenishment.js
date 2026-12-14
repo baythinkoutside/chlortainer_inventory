@@ -2,7 +2,9 @@
 // Pure functions: no React, no Supabase. Feed it rows, get recommendations back.
 //
 // Two purposes share one stock pool:
-//   1. Manufacturing fulfillment: vessel order lines x control lists (Main/Loose/Spare).
+//   1. Manufacturing fulfillment. The order's loaded packing lists (Main/Loose/Spare) are the
+//      parts it needs. For a list type that has not been loaded yet, the vessel lines x the
+//      control list for that type stand in as an estimate.
 //      Every list type is needed at the planned paint-start date minus pick/box/stage time,
 //      because staged parts ship when vessels pass hydro and move to paint.
 //   2. Customer maintenance POs: direct part lines and kits (confirmed POs only).
@@ -58,27 +60,74 @@ const PROCUREMENT_DEFAULT = {
 
 const ANCHOR_FIELD = { paint_start: "paint_start_date", ship_date: "ship_date", build_start: "build_start_date" };
 
-// Vessel order lines x control lists -> dated demand events.
-export function buildPlannedDemand({ orderLines, controlLines, listTypes, today }) {
+// Manufacturing demand -> dated demand events.
+// A manufacturing order's loaded packing lists are what it needs, list type by list type.
+// Only for a list type with no packing list loaded do vessel lines x control lists stand in.
+// Dates and firmness come from the order's vessel lines (earliest anchor wins); an order with
+// packing lists but no vessel lines is firm and dated from the order's ship date.
+export function buildPlannedDemand({ orderLines, controlLines, listTypes, today, packingLines = [], orders = [] }) {
   const typeInfo = Object.fromEntries(listTypes.map((t) => [t.name, t]));
+  const infoFor = (lt) => typeInfo[lt] || { needed_by_anchor: "paint_start", lead_buffer_days: 0 };
+  const anchorOf = (ol, lt) => {
+    const primary = ANCHOR_FIELD[infoFor(lt).needed_by_anchor] || "paint_start_date";
+    const anchor = ol[primary] || ol.paint_start_date || ol.ship_date || ol.build_start_date || null;
+    return { anchor, fallback: !!anchor && !ol[primary] };
+  };
   const byModel = {};
   for (const c of controlLines) (byModel[c.vessel_model_id] ||= []).push(c);
+  const mfgOrders = new Map(orders.filter((o) => (o.order_type || "manufacturing") === "manufacturing").map((o) => [o.id, o]));
+  const packed = {}; // order_id -> list_type -> [lines]
+  for (const pl of packingLines) {
+    if (!mfgOrders.has(pl.order_id)) continue;
+    ((packed[pl.order_id] ||= {})[pl.list_type] ||= []).push(pl);
+  }
+  const linesByOrder = {};
+  for (const ol of orderLines) (linesByOrder[ol.order_id] ||= []).push(ol);
 
   const events = [];
+  // 1. Control-list estimate, only for list types this order has no packing list for.
   for (const ol of orderLines) {
     const firm = FIRM_STATUSES.includes(ol.status);
     if (!firm && !TENTATIVE_STATUSES.includes(ol.status)) continue; // Shipped / Cancelled
     for (const c of byModel[ol.vessel_model_id] || []) {
-      const t = typeInfo[c.list_type] || { needed_by_anchor: "paint_start", lead_buffer_days: 0 };
-      const primary = ANCHOR_FIELD[t.needed_by_anchor] || "paint_start_date";
-      const anchor = ol[primary] || ol.paint_start_date || ol.ship_date || ol.build_start_date || null;
+      if (packed[ol.order_id]?.[c.list_type]) continue;
+      const { anchor, fallback } = anchorOf(ol, c.list_type);
       events.push({
-        source: "manufacturing", firm, allocated: ALLOCATED_STATUSES.includes(ol.status),
+        source: "manufacturing", basis: "control_list", firm, allocated: ALLOCATED_STATUSES.includes(ol.status),
         part_id: c.part_id, qty: Number(c.qty_per_unit) * ol.units,
-        needed_by: addDays(anchor || today, -(t.lead_buffer_days || 0)),
+        needed_by: addDays(anchor || today, -(infoFor(c.list_type).lead_buffer_days || 0)),
         order_id: ol.order_id, order_line_id: ol.id, list_type: c.list_type,
-        undated: !anchor, date_fallback: !!anchor && !ol[primary],
+        undated: !anchor, date_fallback: fallback,
       });
+    }
+  }
+  // 2. Loaded packing lists.
+  for (const [orderId, byType] of Object.entries(packed)) {
+    const order = mfgOrders.get(orderId);
+    const all = linesByOrder[orderId] || [];
+    const live = all.filter((ol) => FIRM_STATUSES.includes(ol.status) || TENTATIVE_STATUSES.includes(ol.status));
+    if (all.length && !live.length) continue; // every vessel line shipped or cancelled
+    for (const [listType, lines] of Object.entries(byType)) {
+      let firm = true, allocated = false, anchor = order.ship_date || null, fallback = false, lineId = null;
+      if (live.length) {
+        const dated = live.map((ol) => ({ ol, ...anchorOf(ol, listType) }))
+          .sort((a, b) => String(a.anchor || "9999").localeCompare(String(b.anchor || "9999")));
+        const d = dated[0];
+        firm = FIRM_STATUSES.includes(d.ol.status); allocated = ALLOCATED_STATUSES.includes(d.ol.status);
+        anchor = d.anchor || order.ship_date || null; fallback = d.fallback || (!d.anchor && !!order.ship_date); lineId = d.ol.id;
+      }
+      const qtyByPart = {};
+      for (const pl of lines) qtyByPart[pl.part_id] = (qtyByPart[pl.part_id] || 0) + Number(pl.qty || 0);
+      for (const [partId, qty] of Object.entries(qtyByPart)) {
+        if (qty <= 0) continue;
+        events.push({
+          source: "manufacturing", basis: "packing_list", firm, allocated,
+          part_id: partId, qty,
+          needed_by: addDays(anchor || today, -(infoFor(listType).lead_buffer_days || 0)),
+          order_id: orderId, order_line_id: lineId, list_type: listType,
+          undated: !anchor, date_fallback: fallback,
+        });
+      }
     }
   }
   return events;
@@ -214,12 +263,12 @@ export function forecast(input, optsIn = {}) {
   const {
     parts = [], procurement = [], supplierLinks = [], controlLines = [], orderLines = [],
     listTypes = [], openPoLines = [], historyMonthlyUsage = {},
-    maintenanceLines = [], kitLines = [],
+    maintenanceLines = [], kitLines = [], packingLines = [], orders = [],
   } = input;
 
   const procMap = Object.fromEntries(procurement.map((p) => [p.part_id, { ...PROCUREMENT_DEFAULT, ...p }]));
   const events = [
-    ...buildPlannedDemand({ orderLines, controlLines, listTypes, today }),
+    ...buildPlannedDemand({ orderLines, controlLines, listTypes, today, packingLines, orders }),
     ...buildMaintenanceDemand({ maintenanceLines, kitLines, today }),
   ];
   const eventsByPart = {};
