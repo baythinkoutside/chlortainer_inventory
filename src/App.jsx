@@ -5193,7 +5193,7 @@ function PoGroupCard({ g, supplier, parts, draftKeys, canCreate, onCreate, busy,
 // One forecast drives the header badge, the Inventory and Parts tabs, and the Replenishment tab,
 // so every screen gives the same answer. A part's Min Stock acts as its minimum unless the
 // item's procurement settings give one.
-function useReplenishmentForecast({ parts:allParts, procurement:allProc, controlLines, packingSlipTypes, purchaseOrders, poLines, kitLines, orderLines, maintLines, orders }, { horizon="180", tieBreak="maintenance" }={}) {
+function useReplenishmentForecast({ parts:allParts, procurement:allProc, controlLines, packingSlipTypes, purchaseOrders, poLines, kitLines, orderLines, maintLines, orders, packingLines=[] }, { horizon="180", tieBreak="maintenance" }={}) {
   const parts=useMemo(()=>allParts.filter(isActive),[allParts]);
   const procurement=useMemo(()=>{ const ok=new Set(parts.map(p=>p.id)); return allProc.filter(p=>ok.has(p.part_id)); },[allProc,parts]);
   const inactiveIds=useMemo(()=>new Set(allParts.filter(p=>!isActive(p)).map(p=>p.id)),[allParts]);
@@ -5214,7 +5214,9 @@ function useReplenishmentForecast({ parts:allParts, procurement:allProc, control
     parts,procurement:procWithMins,supplierLinks,controlLines:controlLines.filter(c=>!directIds.has(c.part_id)&&!inactiveIds.has(c.part_id)),listTypes:packingSlipTypes,openPoLines,kitLines,
     orderLines:orderLines.filter(l=>liveOrders.has(l.order_id)),
     maintenanceLines:maintLines.filter(l=>liveOrders.has(l.order_id)&&!directIds.has(l.part_id)&&!inactiveIds.has(l.part_id)),
-  },{today:localToday(),horizonDays:+horizon,tieBreak}),[inactiveIds,directIds,parts,procWithMins,supplierLinks,controlLines,packingSlipTypes,openPoLines,kitLines,orderLines,maintLines,liveOrders,horizon,tieBreak]);
+    packingLines:packingLines.filter(l=>liveOrders.has(l.order_id)&&!directIds.has(l.part_id)&&!inactiveIds.has(l.part_id)),
+    orders:orders.filter(o=>liveOrders.has(o.id)),
+  },{today:localToday(),horizonDays:+horizon,tieBreak}),[inactiveIds,directIds,parts,procWithMins,supplierLinks,controlLines,packingSlipTypes,openPoLines,kitLines,orderLines,maintLines,packingLines,orders,liveOrders,horizon,tieBreak]);
   const byPart=useMemo(()=>new Map(result.recommendations.map(r=>[r.part_id,r])),[result]);
   // Same rule as the Replenishment tab's "Late" + "Order soon" cards.
   const toOrderNow=useMemo(()=>result.recommendations.filter(r=>["late","order_soon"].includes(r.urgency)&&(r.firm_order_qty>0||r.flags.includes("expedite_open_po"))).length,[result]);
@@ -5234,7 +5236,7 @@ function stockStatus(part, rec){
   return {label:"OK",color:"green"};
 }
 
-function ReplenishmentTab({ parts, suppliers, orders, orderLines, controlLines, packingSlipTypes, maintLines, kitLines, procurement, purchaseOrders, poLines, actions }) {
+function ReplenishmentTab({ packingLines=[], parts, suppliers, orders, orderLines, controlLines, packingSlipTypes, maintLines, kitLines, procurement, purchaseOrders, poLines, actions }) {
   const [view,setView]=useState("recs");
   const [horizon,setHorizon]=useState("180");
   const [tieBreak,setTieBreak]=useState("maintenance");
@@ -5245,7 +5247,7 @@ function ReplenishmentTab({ parts, suppliers, orders, orderLines, controlLines, 
   const [busy,run]=useRun();
   const [msg,setMsg]=useState("");
 
-  const {result}=useReplenishmentForecast({parts,procurement,controlLines,packingSlipTypes,purchaseOrders,poLines,kitLines,orderLines,maintLines,orders},{horizon,tieBreak});
+  const {result}=useReplenishmentForecast({parts,procurement,controlLines,packingSlipTypes,purchaseOrders,poLines,kitLines,orderLines,maintLines,orders,packingLines},{horizon,tieBreak});
 
   const draftKeys=useMemo(()=>{
     const d=new Map(purchaseOrders.filter(p=>p.status==="Draft").map(p=>[p.id,p.supplier_id]));
@@ -5344,7 +5346,7 @@ function ReplenishmentTab({ parts, suppliers, orders, orderLines, controlLines, 
           </tbody>
         </table>
       </div>
-      <div style={{fontSize:11,color:C.textLight,marginTop:8}}>Order qty = firm demand (lists final or later, and maintenance POs). Tentative adds demand from signed POs whose lists are not final. Stock reserved for released/staged vessels is held back.</div>
+      <div style={{fontSize:11,color:C.textLight,marginTop:8}}>Order qty = firm demand (lists final or later, and maintenance POs). Manufacturing demand comes from each order's loaded packing lists; a list type not loaded yet is estimated from the vessel lines and control list. Tentative adds demand from signed POs whose lists are not final. Stock reserved for released/staged vessels is held back.</div>
     </div>}
 
     {view==="pos"&&<div>
@@ -5527,7 +5529,7 @@ function MainApp({ user, onSignOut }) {
   const {fabricators,parts,suppliers,lps,labelQueue,mfgBarcodes,supplierStock,packingSlipTypes,customers,
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
     loading,error,actions}=useData();
-  const replen=useReplenishmentForecast({parts,procurement,controlLines,packingSlipTypes,purchaseOrders,poLines,kitLines,orderLines,maintLines,orders});
+  const replen=useReplenishmentForecast({parts,procurement,controlLines,packingSlipTypes,purchaseOrders,poLines,kitLines,orderLines,maintLines,orders,packingLines});
   const alerts=replen.toOrderNow;   // parts to order now: same count as Replenishment's Late + Order soon
   const [isAdmin,setIsAdmin]=useState(user?.app_metadata?.role==="admin");
   useActivityHeartbeat(tab,()=>signOutDeactivated(onSignOut));   // Users tab "Online now" + sign out if deactivated
@@ -5625,7 +5627,7 @@ function MainApp({ user, onSignOut }) {
           :tab==="binlabels"?<BinLabelsTab parts={parts.filter(isActive)} allParts={parts} labelQueue={labelQueue} actions={actions} ui={{C,Btn,Input,Sel,SectionTitle}}/>
           :tab==="orders"?<OrdersTab packingLines={packingLines} packingSlipTypes={packingSlipTypes} lps={lps} orders={orders} orderLines={orderLines} maintLines={maintLines} customers={customers} vesselModels={vesselModels} controlLines={controlLines} maintKits={maintKits} kitLines={kitLines} parts={parts} actions={actions} focus={orderFocus} onFocusDone={()=>setOrderFocus(null)} onOpenLp={openLp}/>
           :tab==="controllists"?<ControlListsTab vesselModels={vesselModels} controlLines={controlLines} maintKits={maintKits} kitLines={kitLines} asmLines={asmLines} parts={parts} packingSlipTypes={packingSlipTypes} actions={actions}/>
-          :tab==="replenish"?<ReplenishmentTab parts={parts} suppliers={suppliers} orders={orders} orderLines={orderLines} controlLines={controlLines} packingSlipTypes={packingSlipTypes} maintLines={maintLines} kitLines={kitLines} procurement={procurement} purchaseOrders={purchaseOrders} poLines={poLines} actions={actions}/>
+          :tab==="replenish"?<ReplenishmentTab packingLines={packingLines} parts={parts} suppliers={suppliers} orders={orders} orderLines={orderLines} controlLines={controlLines} packingSlipTypes={packingSlipTypes} maintLines={maintLines} kitLines={kitLines} procurement={procurement} purchaseOrders={purchaseOrders} poLines={poLines} actions={actions}/>
           :tab==="pos"?<PurchaseOrdersTab purchaseOrders={purchaseOrders} poLines={poLines} suppliers={suppliers} parts={parts} actions={actions}/>
           :tab==="audit"?<AuditLogTab/>
           :tab==="users"&&isAdmin?<UsersTab currentUserId={user?.id}/>
