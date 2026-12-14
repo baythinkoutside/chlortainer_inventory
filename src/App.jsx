@@ -1099,7 +1099,7 @@ function useData() {
   }
 
   async function createPurchaseOrder({supplier_id,notes,lines}){
-    const id = newId("PO");
+    const id = newId("REQ");
     await dbRun(_sb.from("purchase_orders").insert({id,supplier_id,status:"Draft",notes:notes||null,created_by:getCurrentUser()?.id||null}));
     await dbRun(_sb.from("purchase_order_lines").insert(lines.map(l=>({po_id:id,part_id:l.part_id,qty:+l.qty,unit_cost:l.unit_cost??null,mfg_part_no:l.mfg_part_no||null,needed_by:l.needed_by||null,source_orders:l.source_orders||[]}))));
     await logAudit("po_create","purchase_order",id,{supplier_id,lines:lines.map(l=>({part_id:l.part_id,qty:l.qty}))});
@@ -1501,14 +1501,21 @@ function QueueLabelsCheck({ checked, onChange, qty }){
 }
 
 // ─── Receive Result ───────────────────────────────────────────────────────────
+// Statuses whose quantities count as "on order" (forecast, pick screen supply).
+function isOnOrderStatus(s){ return ["Ordered","Sent","Partially Received"].includes(s); }
+// Statuses that can be received against. Submitted is included because parts can arrive before anyone marks the requisition ordered.
+function isReceivableStatus(s){ return ["Submitted","Ordered","Sent","Partially Received"].includes(s); }
+// How a requisition is named on screen: its QuickBooks PO # when known, with the app's REQ number.
+function reqLabel(po){ return po?.qbo_po_number?`PO ${po.qbo_po_number} (${po.id})`:(po?.id||""); }
+
 function ReceiveResult({ result, parts, suppliers, mfgBarcodes, lastScanned, receiveQty, setReceiveQty, saving, onBack, onConfirm, purchaseOrders=[], poLines=[] }) {
   const live=parts.find(x=>x.id===result.data.id)||result.data;
   const mfgMatch=lastScanned?mfgBarcodes.find(m=>m.barcode.toUpperCase()===lastScanned.toUpperCase()):null;
   const sup=mfgMatch?suppliers.find(s=>s.id===mfgMatch.supplier_id):null;
   const supName=id=>suppliers.find(s=>s.id===id)?.name||id||"No supplier";
-  // Open PO lines for this part. The scanned product barcode's supplier comes first, then the earliest expected.
+  // Open requisition lines for this part. The scanned product barcode's supplier comes first, then the earliest expected.
   const openLines=useMemo(()=>{
-    const open=new Map(purchaseOrders.filter(p=>["Sent","Partially Received"].includes(p.status)).map(p=>[p.id,p]));
+    const open=new Map(purchaseOrders.filter(p=>isReceivableStatus(p.status)).map(p=>[p.id,p]));
     return poLines.filter(l=>l.part_id===live.id&&open.has(l.po_id)&&(+l.qty-(+l.qty_received||0))>0)
       .map(l=>({line:l,po:open.get(l.po_id),out:+l.qty-(+l.qty_received||0)}))
       .sort((a,b)=>((b.po.supplier_id===sup?.id)-(a.po.supplier_id===sup?.id))||String(a.po.expected_date||"9999").localeCompare(String(b.po.expected_date||"9999")));
@@ -1516,7 +1523,7 @@ function ReceiveResult({ result, parts, suppliers, mfgBarcodes, lastScanned, rec
   const [choice,setChoice]=useState(null);           // line id, or "none"
   const [noPoSupplier,setNoPoSupplier]=useState(sup?.id||"");
   const [queueLbl,setQueueLbl]=useState(getQueuePref);
-  useEffect(()=>{                                     // default: the first open PO line, received in full
+  useEffect(()=>{                                     // default: the first open requisition line, received in full
     if(openLines.length){ setChoice(openLines[0].line.id); setReceiveQty(openLines[0].out); }
     else setChoice("none");
   },[openLines.length]);
@@ -1545,15 +1552,15 @@ function ReceiveResult({ result, parts, suppliers, mfgBarcodes, lastScanned, rec
         {openLines.map(o=><button key={o.line.id} onClick={()=>pick(o.line.id)} style={opt(choice===o.line.id)}>
           <span style={{fontSize:18,lineHeight:"20px"}}>{choice===o.line.id?"◉":"○"}</span>
           <span style={{flex:1,minWidth:0}}>
-            <span style={{display:"block",fontWeight:800,fontSize:14}}><span style={{fontFamily:"monospace"}}>{o.po.id}</span> · {supName(o.po.supplier_id)}{o.po.supplier_id&&o.po.supplier_id===sup?.id?" ✓":""}</span>
-            <span style={{display:"block",fontSize:12,color:C.textMid}}>{o.out} outstanding of {o.line.qty}{+o.line.qty_received?` (${o.line.qty_received} already received)`:""}{o.po.expected_date?` · expected ${fmtDate(o.po.expected_date)}`:""}</span>
+            <span style={{display:"block",fontWeight:800,fontSize:14}}><span style={{fontFamily:"monospace"}}>{reqLabel(o.po)}</span> · {supName(o.po.supplier_id)}{o.po.supplier_id&&o.po.supplier_id===sup?.id?" ✓":""}</span>
+            <span style={{display:"block",fontSize:12,color:C.textMid}}>{o.out} outstanding of {o.line.qty}{+o.line.qty_received?` (${o.line.qty_received} already received)`:""}{o.po.expected_date?` · expected ${fmtDate(o.po.expected_date)}`:""}{o.po.status==="Submitted"?" · not yet marked ordered":""}</span>
           </span>
         </button>)}
         <button onClick={()=>setChoice("none")} style={opt(choice==="none")}>
           <span style={{fontSize:18,lineHeight:"20px"}}>{choice==="none"?"◉":"○"}</span>
           <span style={{flex:1,minWidth:0}}>
-            <span style={{display:"block",fontWeight:800,fontSize:14}}>No purchase order</span>
-            <span style={{display:"block",fontSize:12,color:C.textMid}}>{openLines.length?"Found stock, a return, or a delivery with no PO in the app.":"There are no open POs for this part. Stock is added without a PO."}</span>
+            <span style={{display:"block",fontWeight:800,fontSize:14}}>No requisition</span>
+            <span style={{display:"block",fontSize:12,color:C.textMid}}>{openLines.length?"Found stock, a return, or a delivery that is not on a requisition in the app.":"There are no open requisitions for this part. Stock is added without one."}</span>
           </span>
         </button>
         {choice==="none"&&(live.suppliers||[]).length>0&&<Sel label="Supplier (optional)" value={noPoSupplier} onChange={e=>setNoPoSupplier(e.target.value)}>
@@ -1570,17 +1577,17 @@ function ReceiveResult({ result, parts, suppliers, mfgBarcodes, lastScanned, rec
         </div>
       </Field>
       {over>0&&<div style={{background:C.warnBg,border:`1px solid ${C.warnBdr}`,borderRadius:6,padding:"10px 14px",fontSize:13,color:C.warnText}}>
-        ⚠ That is <b>{over} more</b> than the {sel.out} outstanding on {sel.po.id}. The extra still goes into stock and is recorded on the PO as over-received.</div>}
+        ⚠ That is <b>{over} more</b> than the {sel.out} outstanding on {reqLabel(sel.po)}. The extra still goes into stock and is recorded on the requisition as over-received.</div>}
       <div style={{background:C.greenBg,border:`1px solid ${C.greenBdr}`,borderRadius:6,padding:"10px 14px",fontSize:13,color:C.greenText}}>
         New stock total: <strong>{live.stock+(+receiveQty||0)} {live.uom}</strong>
         {unitCost!=null&&<span style={{marginLeft:12}}>· Receipt value: <strong>${((+receiveQty||0)*unitCost).toFixed(2)}</strong></span>}
-        {sel&&<div style={{marginTop:2}}>{sel.po.id} will show {(+sel.line.qty_received||0)+(+receiveQty||0)} of {sel.line.qty} received.</div>}
+        {sel&&<div style={{marginTop:2}}>{reqLabel(sel.po)} will show {(+sel.line.qty_received||0)+(+receiveQty||0)} of {sel.line.qty} received.</div>}
       </div>
       <QueueLabelsCheck checked={queueLbl} onChange={setQueueLbl} qty={+receiveQty>0?+receiveQty:null}/>
       <div style={{display:"flex",gap:10}}>
         <Btn variant="outline" style={{flex:1,justifyContent:"center",minHeight:48}} onClick={onBack}>← Back</Btn>
         <Btn style={{flex:1,justifyContent:"center",minHeight:48}} disabled={saving||!choice||!(+receiveQty>0)}
-          onClick={()=>{ if(over>0&&!window.confirm(`Receive ${receiveQty} on ${sel.po.id}? Only ${sel.out} are outstanding.`)) return;
+          onClick={()=>{ if(over>0&&!window.confirm(`Receive ${receiveQty} on ${reqLabel(sel.po)}? Only ${sel.out} are outstanding.`)) return;
             onConfirm(sel?{po:sel.po,line:sel.line}:{supplierId:noPoSupplier||null,upc:mfgMatch?.barcode||null},queueLbl); }}>
           {saving?"Saving…":"✅ Confirm Receipt"}</Btn>
       </div>
@@ -1682,7 +1689,7 @@ function lpPickProgress(items){
 // no ship date counts as "ship now" = its created date), ties by created date then LP id. A packing list
 // loaded later with an earlier ship date therefore moves ahead and takes unpicked stock first; parts already
 // picked into another LP are never taken.
-// Supply per part = on hand now, then open supplier POs (Sent / Partially Received) by expected date.
+// Supply per part = on hand now, then open requisitions (Ordered / Partially Received) by expected date.
 // A line is "covered" when POs due on/before its ship date make up what the shelf can't.
 // ctx = { orders, purchaseOrders, poLines }  (all optional)
 // Returns { byIdx: Map(lineIdx → line status), summary, shipDate }.
@@ -1706,7 +1713,7 @@ function lpAvailability(lp, lps, parts, ctx={}){
   // Supply pools per part
   const shelf=new Map();   // partId → qty left on the shelf
   const shelfOf=id=>{ if(!shelf.has(id)) shelf.set(id,Math.max(0,+(parts.find(p=>p.id===id)?.stock)||0)); return shelf.get(id); };
-  const openPo=new Map((purchaseOrders||[]).filter(po=>["Sent","Partially Received"].includes(po.status)).map(po=>[po.id,po]));
+  const openPo=new Map((purchaseOrders||[]).filter(po=>isOnOrderStatus(po.status)).map(po=>[po.id,po]));
   const incoming=new Map();   // partId → [{poId, date|null, qty}] sorted by date (undated last)
   for(const l of poLines||[]){
     const po=openPo.get(l.po_id); if(!po) continue;
@@ -1772,7 +1779,7 @@ function StockSummary({ summary, compact=false }){
   const s=summary; const open=s.lines-s.picked;
   if(!s.lines||open===0) return null;
   const n=s.partial+s.out;
-  const cov=s.covered?` · ⏳ ${s.covered} waiting on a PO`:"";
+  const cov=s.covered?` · ⏳ ${s.covered} waiting on an order`:"";
   if(n===0) return <span style={{color:s.covered?"#1F5F99":C.greenText,fontWeight:700}}>✓ {open===s.lines?`All ${open}`:`${open} remaining`} line{open!==1?"s":""} {s.covered?"covered by ship date":"in stock"}{cov}</span>;
   return <span style={{color:s.out?C.red:C.warnText,fontWeight:700}}>⚠ {n} of {open} line{open!==1?"s":""} short{compact?"":`: ${s.shortLines.map(x=>`${x.partId} (need ${x.left}, ${x.avail} available)`).join(", ")}`}{cov}</span>;
 }
@@ -1954,7 +1961,7 @@ function PickScreen({ lpId, lps, supply, parts, mfgBarcodes, actions, onClose })
 
             {avail.summary.partial+avail.summary.out+avail.summary.covered>0&&<div style={{background:avail.summary.out?C.redLight:C.warnBg,border:`1.5px solid ${avail.summary.out?C.redBorder:C.warnBdr}`,borderRadius:10,padding:"10px 12px",fontSize:13}}>
               <StockSummary summary={avail.summary}/>
-              <div style={{fontSize:11,color:C.textMid,marginTop:4}}>Pick what's on the shelf. {avail.summary.covered?"⏳ lines arrive on a PO before the ship date. ":""}{avail.summary.partial+avail.summary.out?"Short lines can ship short or wait for a PO (Purchasing tab).":""}</div>
+              <div style={{fontSize:11,color:C.textMid,marginTop:4}}>Pick what's on the shelf. {avail.summary.covered?"⏳ lines arrive on order before the ship date. ":""}{avail.summary.partial+avail.summary.out?"Short lines can ship short or wait for an order (Purchasing tab).":""}</div>
             </div>}
 
             {/* Filter */}
@@ -2066,7 +2073,7 @@ function ScanTab({ orders, parts, suppliers, lps, mfgBarcodes, actions, replenBy
         try{ await actions.queueItemLabels(live.id,+receiveQty,choice?.po?"po_receive":"receive_no_po",choice?.po?.id||null); q=" · 🏷️ labels queued"; }
         catch(e){ q=` · ⚠ labels not queued: ${e.message||e}`; }
       }
-      showToast(`✅ Received ${receiveQty} ${live.uom} of ${live.id}${choice?.po?` on ${choice.po.id}`:" (no PO)"}${q}`);
+      showToast(`✅ Received ${receiveQty} ${live.uom} of ${live.id}${choice?.po?` on ${reqLabel(choice.po)}`:" (no requisition)"}${q}`);
       setResult(null);setReceiveQty(1);setLastScanned("");
     }catch(e){ showToast(`⚠ Not saved: ${e.message||e}`); }
     setSaving(false);
@@ -2077,7 +2084,7 @@ function ScanTab({ orders, parts, suppliers, lps, mfgBarcodes, actions, replenBy
 
   const modes=[
     {id:"lookup",icon:"🔍",label:"Look Up Part",desc:"Scan a SKU to view part details & stock level"},
-    {id:"receive",icon:"📥",label:"Receive Stock",desc:"Scan a part, pick its open PO, confirm the quantity"},
+    {id:"receive",icon:"📥",label:"Receive Stock",desc:"Scan a part, pick its open requisition, confirm the quantity"},
     {id:"count",icon:"🔢",label:"Count Stock",desc:"Scan a part and enter how many are on the shelf"},
     {id:"pick",icon:"📤",label:"Pick a License Plate",desc:"Scan the LP label, then pick its parts into the container"},
   ];
@@ -3103,7 +3110,7 @@ function InventoryTab({ parts:allParts, suppliers, replen, onOpenReplenishment, 
           {r&&(qty>0||r.flags.length>0)&&<div onClick={e=>{e.stopPropagation();onOpenReplenishment();}} style={{cursor:"pointer",background:st.color==="red"?C.redLight:st.color==="amber"?C.warnBg:"#EBF2FA",border:`1px solid ${st.color==="red"?C.redBorder:st.color==="amber"?C.warnBdr:"#9DC3E6"}`,borderRadius:6,padding:"8px 12px",fontSize:12,color:C.navy,display:"flex",gap:10,flexWrap:"wrap",alignItems:"center"}}>
             <span style={{flex:1,minWidth:180}}>
               {qty>0?<><b>Order {qty} {p.uom||"EA"}</b>{r.order_by?` by ${fmtDate(r.order_by)}`:""}{r.need_by?` · needed ${fmtDate(r.need_by)}`:""}{r.supplier_id?` · ${supName(r.supplier_id)||r.supplier_id}`:" · no supplier set"}</>
-                :<b>{r.flags.includes("expedite_open_po")?`Open PO arrives ${r.po_late_days} day(s) late. Expedite it.`:"Short, but set to do not reorder."}</b>}
+                :<b>{r.flags.includes("expedite_open_po")?`The open order arrives ${r.po_late_days} day(s) late. Expedite it.`:"Short, but set to do not reorder."}</b>}
               <div style={{color:C.textMid,marginTop:2}}>{r.reason}</div>
             </span>
             <span style={{fontWeight:700,color:C.navy,whiteSpace:"nowrap"}}>Replenishment ›</span>
@@ -3898,10 +3905,15 @@ const money = (n) => n==null ? "—" : `$${(+n).toLocaleString(undefined,{minimu
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g,(c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const LINE_STATUSES = ["PO Signed","Lists Draft","Lists Final","Released","Staged","Shipped","Cancelled"];
 const lineStatusColor = (s) => ({"PO Signed":"gray","Lists Draft":"amber","Lists Final":"blue","Released":"navy","Staged":"navy","Shipped":"green","Cancelled":"red"}[s]||"gray");
-const PO_STATUSES = ["Draft","Sent","Partially Received","Received","Cancelled"];
-const poStatusColor = (s) => ({"Draft":"gray","Sent":"blue","Partially Received":"amber","Received":"green","Cancelled":"red"}[s]||"gray");
+// Requisitions: the app's request for parts. TGO places the actual purchase order in QuickBooks
+// (the system of record), and its QuickBooks PO # is added to the requisition when TGO has it.
+// Draft → Submitted (sent to TGO) → Ordered (TGO placed it in QuickBooks) → Partially Received → Received, or Cancelled.
+// "Sent" is the old name for Ordered, kept so any older rows still read correctly.
+const PO_STATUSES = ["Draft","Submitted","Ordered","Partially Received","Received","Cancelled"];
+const poStatusColor = (s) => ({"Draft":"gray","Submitted":"navy","Ordered":"blue","Sent":"blue","Partially Received":"amber","Received":"green","Cancelled":"red"}[s]||"gray");
+const reqStatusLabel = (s) => s==="Sent"?"Ordered":s;
 const FLAG_LABELS = {
-  expedite:"Expedite", expedite_open_po:"Chase open PO", po_arrives_late:"PO arrives late", no_supplier:"No supplier",
+  expedite:"Expedite", expedite_open_po:"Chase open order", po_arrives_late:"Order arrives late", no_supplier:"No supplier",
   lead_time_unknown:"Lead time unknown", shortage_but_do_not_reorder:"Short · no-reorder item",
   undated_demand:"Undated demand", paint_start_missing:"Paint date missing",
 };
@@ -3982,7 +3994,7 @@ function printPurchaseOrder({ po, supplier, lines, parts }) {
   const total=lines.reduce((s,l)=>s+(l.unit_cost!=null?l.qty*l.unit_cost:0),0);
   const w=window.open("","_blank");
   if(!w){ alert("Allow pop-ups to print."); return; }
-  w.document.write(`<!DOCTYPE html><html><head><title>${esc(po.id||"Draft PO")}</title><style>
+  w.document.write(`<!DOCTYPE html><html><head><title>${esc(po.id||"Draft requisition")}</title><style>
     *{box-sizing:border-box}body{font-family:Arial,sans-serif;padding:28px;color:#1C2B3A;max-width:820px;margin:0 auto}
     .top{display:flex;justify-content:space-between;border-bottom:4px solid #F5A623;padding-bottom:10px;margin-bottom:16px}
     h1{margin:0;font-size:22px}.sub{font-size:11px;color:#8A9BB0;letter-spacing:2px;text-transform:uppercase}
@@ -3992,10 +4004,12 @@ function printPurchaseOrder({ po, supplier, lines, parts }) {
     td{padding:7px 8px;border-bottom:1px solid #E0E3E7}.m{font-family:monospace}.r{text-align:right}
     .total{text-align:right;margin-top:12px;font-size:15px;font-weight:700}.notes{margin-top:18px;font-size:12px;color:#4A5568}
     @media print{body{padding:8px}}</style></head><body onload="window.print()">
-    <div class="top"><div><h1>ChlorTainer</h1><div class="sub">TGO Technologies, Inc. · Purchase Order</div></div>
-    <div class="po"><b>${esc(po.id||"DRAFT")}</b><div>${esc(po.status||"Draft")}</div></div></div>
+    <div class="top"><div><h1>ChlorTainer</h1><div class="sub">TGO Technologies, Inc. · Purchase Requisition</div></div>
+    <div class="po"><b>${esc(po.id||"DRAFT")}</b><div>${esc(reqStatusLabel(po.status||"Draft"))}</div></div></div>
     <div class="meta">
       <div><b>Supplier</b>${esc(supplier?.name||"—")}<br>${esc(supplier?.contact||"")}<br>${esc(supplier?.phone||"")}</div>
+      <div><b>QuickBooks PO #</b>${esc(po.qbo_po_number||"—")}</div>
+      <div><b>Submitted</b>${esc(fmtDate(po.submitted_date))}</div>
       <div><b>Order date</b>${esc(fmtDate(po.order_date))}</div>
       <div><b>Expected</b>${esc(fmtDate(po.expected_date))}</div>
     </div>
@@ -5155,7 +5169,7 @@ const tdS={padding:"8px 10px",borderBottom:`1px solid ${C.border}`,fontSize:12,v
 function PoGroupCard({ g, supplier, parts, draftKeys, canCreate, onCreate, busy, tentative }) {
   const unassigned=g.supplier_id==="UNASSIGNED";
   const inDraft=g.lines.filter(l=>draftKeys.has(`${g.supplier_id}|${l.part_id}`)).length;
-  const csv=()=>downloadCsv(`${tentative?"tentative-":""}po-${(supplier?.name||g.supplier_id).replace(/\W+/g,"-")}-${localToday()}.csv`,
+  const csv=()=>downloadCsv(`${tentative?"tentative-":""}req-${(supplier?.name||g.supplier_id).replace(/\W+/g,"-")}-${localToday()}.csv`,
     [["Supplier","SKU","Supplier part no","Description","Qty","Unit cost","Extended","Needed by"],
      ...g.lines.map(l=>[supplier?.name||g.supplier_id,l.part_id,l.mfg_part_no||"",parts.find(p=>p.id===l.part_id)?.description||"",l.qty,l.unit_cost??"",l.unit_cost!=null?(l.qty*l.unit_cost).toFixed(2):"",l.needed_by||""])]);
   const print=()=>printPurchaseOrder({po:{id:null,status:tentative?"Tentative preview":"Draft (forecast)",notes:`Generated from replenishment forecast ${localToday()}`},supplier,lines:g.lines,parts});
@@ -5168,7 +5182,7 @@ function PoGroupCard({ g, supplier, parts, draftKeys, canCreate, onCreate, busy,
       <div style={{textAlign:"right"}}><div style={{fontFamily:"monospace",fontSize:20,fontWeight:700,color:C.navy}}>{money(g.total)}</div><div style={{fontSize:10,color:C.textLight}}>est. total</div></div>
     </div>
     {unassigned&&<div style={{background:C.redLight,border:`1px solid ${C.redBorder}`,borderRadius:6,padding:"8px 12px",fontSize:12,color:C.red,marginBottom:8}}>These items have no linked supplier. Link one on the part (Parts Catalog) before ordering.</div>}
-    {inDraft>0&&<div style={{background:C.warnBg,border:`1px solid ${C.warnBdr}`,borderRadius:6,padding:"6px 12px",fontSize:11,color:C.warnText,marginBottom:8}}>⚠ {inDraft} of {g.lines.length} line(s) are already on a draft PO for this supplier. Creating another would duplicate them.</div>}
+    {inDraft>0&&<div style={{background:C.warnBg,border:`1px solid ${C.warnBdr}`,borderRadius:6,padding:"6px 12px",fontSize:11,color:C.warnText,marginBottom:8}}>⚠ {inDraft} of {g.lines.length} line(s) are already on a draft or submitted requisition for this supplier. Creating another would duplicate them.</div>}
     <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse"}}>
       <thead><tr>{["SKU","Description","Supplier part no.","Qty","Unit","Extended","Need by"].map(h=><th key={h} style={thS}>{h}</th>)}</tr></thead>
       <tbody>{g.lines.map(l=><tr key={l.part_id}>
@@ -5184,7 +5198,7 @@ function PoGroupCard({ g, supplier, parts, draftKeys, canCreate, onCreate, busy,
     <div style={{display:"flex",gap:8,justifyContent:"flex-end",marginTop:10,flexWrap:"wrap"}}>
       <Btn variant="outline" style={{padding:"6px 12px",fontSize:12}} onClick={csv}>⬇ CSV</Btn>
       <Btn variant="outline" style={{padding:"6px 12px",fontSize:12}} onClick={print}>🖨 Print</Btn>
-      {canCreate&&!unassigned&&!tentative&&<Btn disabled={busy} onClick={onCreate}>{busy?"Creating…":"Create draft PO"}</Btn>}
+      {canCreate&&!unassigned&&!tentative&&<Btn disabled={busy} onClick={onCreate}>{busy?"Creating…":"Create draft requisition"}</Btn>}
     </div>
   </div>;
 }
@@ -5200,7 +5214,7 @@ function useReplenishmentForecast({ parts:allParts, procurement:allProc, control
   const supplierLinks=useMemo(()=>parts.flatMap(p=>(p.suppliers||[]).map(s=>({part_id:p.id,supplier_id:s.supplierId,mfg_part_no:s.mfgPartNo,lead_days:s.leadDays,unit_cost:s.unitCost}))),[parts]);
   const liveOrders=useMemo(()=>new Set(orders.filter(o=>!["Cancelled","Closed"].includes(o.status)).map(o=>o.id)),[orders]);
   const openPoLines=useMemo(()=>{
-    const open=new Map(purchaseOrders.filter(p=>["Sent","Partially Received"].includes(p.status)).map(p=>[p.id,p]));
+    const open=new Map(purchaseOrders.filter(p=>isOnOrderStatus(p.status)).map(p=>[p.id,p]));
     return poLines.filter(l=>open.has(l.po_id)).map(l=>({part_id:l.part_id,qty:l.qty,qty_received:l.qty_received,expected_date:open.get(l.po_id).expected_date||l.needed_by}));
   },[purchaseOrders,poLines]);
   const directIds=useMemo(()=>new Set(parts.filter(p=>(p.suppliers||[]).length>0&&p.suppliers.every(x=>x.shipsDirect)).map(p=>p.id)),[parts]);
@@ -5225,7 +5239,7 @@ function useReplenishmentForecast({ parts:allParts, procurement:allProc, control
 // Stock status for a part, from the shared forecast.
 function stockStatus(part, rec){
   if(rec){
-    if(rec.flags.includes("expedite_open_po")) return {label:"Expedite PO",color:"red"};
+    if(rec.flags.includes("expedite_open_po")) return {label:"Expedite order",color:"red"};
     if(rec.flags.includes("shortage_but_do_not_reorder")) return {label:"Short · no reorder",color:"red"};
     const qty=rec.firm_order_qty||rec.order_qty;
     if(qty>0&&rec.urgency==="late") return {label:"Order now (late)",color:"red"};
@@ -5249,9 +5263,12 @@ function ReplenishmentTab({ packingLines=[], parts, suppliers, orders, orderLine
 
   const {result}=useReplenishmentForecast({parts,procurement,controlLines,packingSlipTypes,purchaseOrders,poLines,kitLines,orderLines,maintLines,orders,packingLines},{horizon,tieBreak});
 
+  // Supplier|part keys already on a Draft or Submitted requisition (not yet ordered, so the forecast still shows them).
   const draftKeys=useMemo(()=>{
-    const d=new Map(purchaseOrders.filter(p=>p.status==="Draft").map(p=>[p.id,p.supplier_id]));
-    return new Set(poLines.filter(l=>d.has(l.po_id)).map(l=>`${d.get(l.po_id)}|${l.part_id}`));
+    const d=new Map(purchaseOrders.filter(p=>["Draft","Submitted"].includes(p.status)).map(p=>[p.id,p]));
+    const m=new Map();
+    for(const l of poLines){ const p=d.get(l.po_id); if(!p) continue; const k=`${p.supplier_id}|${l.part_id}`; if(m.get(k)!=="Submitted") m.set(k,p.status); }
+    return m;
   },[purchaseOrders,poLines]);
 
   const recs=result.recommendations;
@@ -5267,7 +5284,7 @@ function ReplenishmentTab({ packingLines=[], parts, suppliers, orders, orderLine
 
   const createPo=(g)=>run(async()=>{
     const id=await actions.createPurchaseOrder({supplier_id:g.supplier_id,notes:`Generated from replenishment forecast ${localToday()}`,lines:g.lines});
-    setMsg(`Created ${id} as a Draft. Review and send it on the Purchase Orders tab.`);
+    setMsg(`Created ${id} as a Draft. Review it and submit it to TGO on the Requisitions tab.`);
   });
 
   const statCard=(label,value,color)=><div style={{flex:"1 1 130px",background:C.white,border:`1.5px solid ${C.border}`,borderRadius:8,padding:"12px 14px"}}>
@@ -5301,7 +5318,7 @@ function ReplenishmentTab({ packingLines=[], parts, suppliers, orders, orderLine
     {msg&&<div style={{background:C.greenBg,border:`1px solid ${C.greenBdr}`,borderRadius:6,padding:"10px 14px",fontSize:13,color:C.greenText,marginBottom:12,display:"flex",justifyContent:"space-between",gap:8}}>
       <span>✅ {msg}</span><button onClick={()=>setMsg("")} style={{background:"none",border:"none",cursor:"pointer",color:C.greenText}}>✕</button></div>}
 
-    <SubTabs value={view} onChange={setView} items={[["recs",`📈 Recommendations (${shownRecs.length})`],["pos","🧾 Draft Purchase Orders"],["items","⚙ Item Settings"]]}/>
+    <SubTabs value={view} onChange={setView} items={[["recs",`📈 Recommendations (${shownRecs.length})`],["pos","🧾 Draft Requisitions"],["items","⚙ Item Settings"]]}/>
 
     {view==="recs"&&<div>
       {!hasDemandData&&<div style={{background:C.warnBg,border:`1px solid ${C.warnBdr}`,borderRadius:8,padding:16,marginBottom:14,fontSize:13,color:C.warnText}}>
@@ -5323,8 +5340,8 @@ function ReplenishmentTab({ packingLines=[], parts, suppliers, orders, orderLine
                   <div style={{fontFamily:"monospace",fontWeight:700,color:C.amber}}>{r.part_id}</div>
                   <div style={{color:C.textMid,maxWidth:240}}>{r.description}</div>
                   <div style={{display:"flex",gap:4,flexWrap:"wrap",marginTop:4}}>
-                    {r.flags.map(f=><Badge key={f} color={flagColor(f)}>{f==="po_arrives_late"?`PO ${r.po_late_days}d late`:(FLAG_LABELS[f]||f)}</Badge>)}
-                    {draftKeys.has(`${r.supplier_id}|${r.part_id}`)&&<Badge color="blue">In draft PO</Badge>}
+                    {r.flags.map(f=><Badge key={f} color={flagColor(f)}>{f==="po_arrives_late"?`Order ${r.po_late_days}d late`:(FLAG_LABELS[f]||f)}</Badge>)}
+                    {draftKeys.has(`${r.supplier_id}|${r.part_id}`)&&<Badge color="blue">{draftKeys.get(`${r.supplier_id}|${r.part_id}`)==="Submitted"?"Requested from TGO":"In draft requisition"}</Badge>}
                   </div>
                 </td>
                 <td style={{...tdS,fontFamily:"monospace",whiteSpace:"nowrap"}}>{r.on_hand} on hand{r.allocated_qty>0&&<div style={{color:C.textLight}}>{r.allocated_qty} reserved</div>}{r.on_order>0&&<div style={{color:C.textLight}}>{r.on_order} on order</div>}</td>
@@ -5388,29 +5405,30 @@ function ReplenishmentTab({ packingLines=[], parts, suppliers, orders, orderLine
 }
 const diffDaysLocal=(d)=>Math.round((new Date(d+"T00:00:00")-new Date(localToday()+"T00:00:00"))/86400000);
 
-// ─── Purchase Orders Tab ─────────────────────────────────────────────────────
+// ─── Requisitions Tab ────────────────────────────────────────────────────────
 function PoDetailModal({ po, lines, supplier, parts, actions, onClose }) {
-  const [f,setF]=useState({order_date:po.order_date||"",expected_date:po.expected_date||"",notes:po.notes||""});
+  const [f,setF]=useState({qbo_po_number:po.qbo_po_number||"",order_date:po.order_date||"",expected_date:po.expected_date||"",notes:po.notes||""});
   const [recv,setRecv]=useState({});
   const [queueLbl,setQueueLbl]=useState(getQueuePref);
   const [busy,run]=useRun();
   // Receive a line, then (optionally) put the same quantity in the item label print queue.
   const receive=async(l,qty)=>{ await actions.receivePoLine(po,l,qty); if(queueLbl) await actions.queueItemLabels(l.part_id,qty,"po_receive",po.id); };
   const total=lines.reduce((s,l)=>s+(l.unit_cost!=null?l.qty*l.unit_cost:0),0);
-  const canReceive=["Sent","Partially Received"].includes(po.status);
+  const canReceive=isReceivableStatus(po.status);
   const out=(l)=>Math.max((+l.qty)-(+l.qty_received||0),0);
-  const dirty=f.order_date!==(po.order_date||"")||f.expected_date!==(po.expected_date||"")||f.notes!==(po.notes||"");
-  const fields=()=>({order_date:f.order_date||null,expected_date:f.expected_date||null,notes:f.notes||null});
-  const csv=()=>downloadCsv(`${po.id}.csv`,[["PO","Supplier","SKU","Supplier part no","Description","Ordered","Received","Unit cost","Needed by"],
-    ...lines.map(l=>[po.id,supplier?.name||"",l.part_id,l.mfg_part_no||"",parts.find(p=>p.id===l.part_id)?.description||"",l.qty,l.qty_received,l.unit_cost??"",l.needed_by||""])]);
-  return <Modal title={po.id} onClose={onClose}>
+  const dirty=f.qbo_po_number!==(po.qbo_po_number||"")||f.order_date!==(po.order_date||"")||f.expected_date!==(po.expected_date||"")||f.notes!==(po.notes||"");
+  const fields=()=>({qbo_po_number:f.qbo_po_number.trim()||null,order_date:f.order_date||null,expected_date:f.expected_date||null,notes:f.notes||null});
+  const csv=()=>downloadCsv(`${po.id}.csv`,[["Requisition","QuickBooks PO #","Supplier","SKU","Supplier part no","Description","Ordered","Received","Unit cost","Needed by"],
+    ...lines.map(l=>[po.id,po.qbo_po_number||"",supplier?.name||"",l.part_id,l.mfg_part_no||"",parts.find(p=>p.id===l.part_id)?.description||"",l.qty,l.qty_received,l.unit_cost??"",l.needed_by||""])]);
+  return <Modal title={reqLabel(po)} onClose={onClose}>
     <div style={{display:"grid",gap:14}}>
       <div style={{display:"flex",justifyContent:"space-between",gap:10,flexWrap:"wrap",alignItems:"center"}}>
         <div><div style={{fontWeight:800,fontSize:15,color:C.navy}}>{supplier?.name||po.supplier_id||"No supplier"}</div>
           <div style={{fontSize:11,color:C.textLight}}>{supplier?.contact} {supplier?.phone&&`· ${supplier.phone}`}</div></div>
-        <div style={{textAlign:"right"}}><Badge color={poStatusColor(po.status)}>{po.status}</Badge><div style={{fontFamily:"monospace",fontSize:18,fontWeight:700,color:C.navy,marginTop:4}}>{money(total)}</div></div>
+        <div style={{textAlign:"right"}}><Badge color={poStatusColor(po.status)}>{reqStatusLabel(po.status)}</Badge>{po.submitted_date&&<div style={{fontSize:11,color:C.textLight,marginTop:2}}>Submitted {fmtDate(po.submitted_date)}</div>}<div style={{fontFamily:"monospace",fontSize:18,fontWeight:700,color:C.navy,marginTop:4}}>{money(total)}</div></div>
       </div>
       <div style={{background:C.offWhite,borderRadius:8,padding:12,display:"grid",gap:10}}>
+        {po.status!=="Draft"&&<Input label="QuickBooks PO # (optional, add when TGO has it)" value={f.qbo_po_number} onChange={e=>setF(p=>({...p,qbo_po_number:e.target.value}))} placeholder="e.g. 4521"/>}
         <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:10}}>
           <Field label="Order date"><input type="date" value={f.order_date} onChange={e=>setF(p=>({...p,order_date:e.target.value}))} style={inputStyle}/></Field>
           <Field label="Expected delivery"><input type="date" value={f.expected_date} onChange={e=>setF(p=>({...p,expected_date:e.target.value}))} style={inputStyle}/></Field>
@@ -5418,11 +5436,14 @@ function PoDetailModal({ po, lines, supplier, parts, actions, onClose }) {
         <Input label="Notes" value={f.notes} onChange={e=>setF(p=>({...p,notes:e.target.value}))}/>
         <div style={{display:"flex",gap:8,justifyContent:"flex-end",flexWrap:"wrap"}}>
           {po.status==="Draft"&&<Btn variant="danger" disabled={busy} onClick={()=>{if(window.confirm(`Delete draft ${po.id}?`))run(async()=>{await actions.deletePurchaseOrder(po.id);onClose();});}}>Delete draft</Btn>}
-          {["Sent","Partially Received"].includes(po.status)&&<Btn variant="danger" disabled={busy} onClick={()=>{if(window.confirm(`Cancel ${po.id}? Quantities already received stay in stock.`))run(()=>actions.updatePurchaseOrder(po.id,{status:"Cancelled"}));}}>Cancel PO</Btn>}
+          {isReceivableStatus(po.status)&&<Btn variant="danger" disabled={busy} onClick={()=>{if(window.confirm(`Cancel ${reqLabel(po)}? Quantities already received stay in stock.`))run(()=>actions.updatePurchaseOrder(po.id,{status:"Cancelled"}));}}>Cancel requisition</Btn>}
           <Btn variant="outline" disabled={!dirty||busy} onClick={()=>run(()=>actions.updatePurchaseOrder(po.id,fields()))}>Save details</Btn>
-          {po.status==="Draft"&&<Btn disabled={!f.expected_date||busy} onClick={()=>run(()=>actions.updatePurchaseOrder(po.id,{...fields(),order_date:f.order_date||localToday(),status:"Sent"}))}>Mark as sent</Btn>}
+          {po.status==="Draft"&&<Btn disabled={busy} onClick={()=>run(()=>actions.updatePurchaseOrder(po.id,{...fields(),submitted_date:localToday(),status:"Submitted"}))}>Submit to TGO</Btn>}
+          {po.status==="Submitted"&&<Btn disabled={!f.expected_date||busy} onClick={()=>run(()=>actions.updatePurchaseOrder(po.id,{...fields(),order_date:f.order_date||localToday(),status:"Ordered"}))}>Mark as ordered</Btn>}
         </div>
-        {po.status==="Draft"&&!f.expected_date&&<div style={{fontSize:11,color:C.warnText}}>Set the expected delivery date to mark this PO as sent. The forecast uses it to net open orders against demand.</div>}
+        {po.status==="Draft"&&<div style={{fontSize:11,color:C.textLight}}>Submit sends this request to TGO to create the purchase order in QuickBooks. No QuickBooks PO # is needed yet.</div>}
+        {po.status==="Submitted"&&<div style={{fontSize:11,color:f.expected_date?C.textLight:C.warnText}}>When TGO has placed the order, set the expected delivery date and mark it ordered. The forecast counts it as on order from then on. The QuickBooks PO # can be added now or later.</div>}
+        {["Ordered","Sent","Partially Received","Received"].includes(po.status)&&!po.qbo_po_number&&<div style={{fontSize:11,color:C.warnText}}>No QuickBooks PO # yet. Add it when TGO sends it so receiving matches the vendor's paperwork.</div>}
       </div>
       <SectionTitle>Lines</SectionTitle>
       <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:520}}>
@@ -5462,14 +5483,14 @@ function PurchaseOrdersTab({ purchaseOrders, poLines, suppliers, parts, actions 
   const [openId,setOpenId]=useState(null);
   const supplierOf=(id)=>suppliers.find(s=>s.id===id);
   const totalOf=(id)=>poLines.filter(l=>l.po_id===id).reduce((s,l)=>s+(l.unit_cost!=null?l.qty*l.unit_cost:0),0);
-  const shown=purchaseOrders.filter(p=>(status==="all"||(status==="open"?["Draft","Sent","Partially Received"].includes(p.status):p.status===status))
-    && `${p.id} ${supplierOf(p.supplier_id)?.name||""}`.toLowerCase().includes(search.toLowerCase()));
+  const shown=purchaseOrders.filter(p=>(status==="all"||(status==="open"?["Draft","Submitted","Ordered","Sent","Partially Received"].includes(p.status):reqStatusLabel(p.status)===status))
+    && `${p.id} ${p.qbo_po_number||""} ${supplierOf(p.supplier_id)?.name||""}`.toLowerCase().includes(search.toLowerCase()));
   const open=purchaseOrders.find(p=>p.id===openId);
   return <div>
     <div style={{display:"flex",gap:10,marginBottom:14,flexWrap:"wrap",alignItems:"center"}}>
-      <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search PO number or supplier…" style={{...inputStyle,flex:"1 1 220px"}}/>
+      <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search requisition, QuickBooks PO # or supplier…" style={{...inputStyle,flex:"1 1 220px"}}/>
       <select value={status} onChange={e=>setStatus(e.target.value)} style={inputStyle}>
-        <option value="open">Open (draft / sent / partial)</option><option value="all">All</option>{PO_STATUSES.map(s=><option key={s} value={s}>{s}</option>)}
+        <option value="open">Open (draft / submitted / ordered / partial)</option><option value="all">All</option>{PO_STATUSES.map(s=><option key={s} value={s}>{s}</option>)}
       </select>
     </div>
     <div style={{display:"grid",gap:10}}>
@@ -5479,15 +5500,15 @@ function PurchaseOrdersTab({ purchaseOrders, poLines, suppliers, parts, actions 
           onMouseEnter={e=>{e.currentTarget.style.borderColor=C.amber;}} onMouseLeave={e=>{e.currentTarget.style.borderColor=C.border;}}>
           <div style={{display:"flex",justifyContent:"space-between",gap:8,flexWrap:"wrap"}}>
             <div>
-              <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:4}}><span style={{fontFamily:"monospace",fontSize:13,fontWeight:700,color:C.navy}}>{p.id}</span><Badge color={poStatusColor(p.status)}>{p.status}</Badge></div>
+              <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:4}}><span style={{fontFamily:"monospace",fontSize:13,fontWeight:700,color:C.navy}}>{p.id}</span><Badge color={poStatusColor(p.status)}>{reqStatusLabel(p.status)}</Badge>{p.qbo_po_number?<span style={{fontSize:12,color:C.textMid}}>QuickBooks PO <strong style={{fontFamily:"monospace"}}>{p.qbo_po_number}</strong></span>:p.status!=="Draft"&&p.status!=="Cancelled"&&<span style={{fontSize:11,color:C.textLight}}>no QuickBooks PO # yet</span>}</div>
               <div style={{fontSize:13,fontWeight:600,color:C.navy}}>{supplierOf(p.supplier_id)?.name||p.supplier_id||"No supplier"}</div>
-              <div style={{fontSize:11,color:C.textLight,marginTop:2}}>{ls.length} line(s) · ordered {fmtDate(p.order_date)} · expected {fmtDate(p.expected_date)}</div>
+              <div style={{fontSize:11,color:C.textLight,marginTop:2}}>{ls.length} line(s){p.submitted_date?` · submitted ${fmtDate(p.submitted_date)}`:""} · ordered {fmtDate(p.order_date)} · expected {fmtDate(p.expected_date)}</div>
             </div>
             <div style={{textAlign:"right"}}><div style={{fontFamily:"monospace",fontSize:18,fontWeight:700,color:C.navy}}>{money(totalOf(p.id))}</div><div style={{fontSize:11,color:C.textLight}}>{recd}/{ord} received</div></div>
           </div>
         </div>;
       })}
-      {shown.length===0&&<div style={{textAlign:"center",padding:48,color:C.textLight}}>No purchase orders. Create a draft from the Replenishment tab.</div>}
+      {shown.length===0&&<div style={{textAlign:"center",padding:48,color:C.textLight}}>No requisitions. Create a draft from the Replenishment tab.</div>}
     </div>
     {open&&<PoDetailModal po={open} lines={poLines.filter(l=>l.po_id===open.id)} supplier={supplierOf(open.supplier_id)} parts={parts} actions={actions} onClose={()=>setOpenId(null)}/>}
   </div>;
@@ -5499,7 +5520,7 @@ function PurchaseOrdersTab({ purchaseOrders, poLines, suppliers, parts, actions 
 const TAB_META={
   scan:{label:"Scan",icon:"📷"}, inventory:{label:"Inventory",icon:"📦"}, parts:{label:"Parts Catalog",icon:"🔩"}, binlabels:{label:"Labels",icon:"🖨️"},
   orders:{label:"Orders",icon:"📑"}, lp:{label:"License Plates",icon:"🏷️"}, controllists:{label:"Control Lists",icon:"🧾"}, customers:{label:"Customers",icon:"🏢"},
-  replenish:{label:"Replenishment",icon:"📈"}, pos:{label:"Purchase Orders",icon:"🛒"}, suppliers:{label:"Suppliers",icon:"🏭"},
+  replenish:{label:"Replenishment",icon:"📈"}, pos:{label:"Requisitions",icon:"📝"}, suppliers:{label:"Suppliers",icon:"🏭"},
   audit:{label:"Audit Log",icon:"📋"}, users:{label:"Users",icon:"👥"},
 };
 function useIsPhone(){
@@ -5971,7 +5992,7 @@ function AuditLogTab() {
     control_line_save:"Control List Line",control_line_delete:"Control List Line Removed",
     kit_add:"Kit Added",kit_edit:"Kit Edited",kit_delete:"Kit Deleted",kit_line_save:"Kit Line",kit_line_delete:"Kit Line Removed",
     list_type_edit:"Pick Time Changed",packing_list_load:"Packing List Loaded",packing_list_delete:"Packing List Removed",procurement_save:"Procurement Settings",
-    po_create:"PO Created",po_status:"PO Status",po_edit:"PO Edited",po_delete:"PO Deleted",
+    po_create:"Requisition Created",po_status:"Requisition Status",po_edit:"Requisition Edited",po_delete:"Requisition Deleted",
     part_move:"Part Moved",part_move_out:"Move Pending",part_move_in:"Part Placed",user_invite:"User Invited",user_update:"User Edited",user_deactivate:"User Deactivated",user_reactivate:"User Reactivated",user_remove:"User Removed",
   };
   const actionColors={

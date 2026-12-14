@@ -315,7 +315,7 @@ export function forecast(input, optsIn = {}) {
       const lastDue = total.lateReceipts.map((r) => r.due).sort().pop();
       if (total.orderQty <= lateQty && addDays(today, lead) >= lastDue) {
         total.orderQty = 0; firm.orderQty = 0;
-        total.reason = `open PO arrives ${poLateDays} day(s) after need-by; a new order would not arrive sooner`;
+        total.reason = `open order arrives ${poLateDays} day(s) after need-by; a new order would not arrive sooner`;
         flags.push("expedite_open_po");
       }
     }
