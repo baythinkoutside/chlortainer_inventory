@@ -455,10 +455,52 @@ function useData() {
     await _sb.from("parts").update({stock:newStock}).eq("id",partId);
     await logAudit("stock_adjust","part",partId,{from:part?.stock,to:newStock,...details});
   }
+  const supplierKey=n=>String(n||"").toLowerCase().replace(/[^a-z0-9]/g,"");
+  const supplierDupe=(name,exceptId)=>suppliers.find(s=>s.id!==exceptId&&supplierKey(s.name)===supplierKey(name));
   async function addSupplier(form){
-    const id=`SUP-${String(suppliers.length+1).padStart(3,"0")}`;
-    await _sb.from("suppliers").insert({id,name:form.name,contact:form.contact,phone:form.phone});
-    await logAudit("supplier_add","supplier",id,{name:form.name});
+    const name=(form.name||"").trim();
+    const dupe=supplierDupe(name);
+    if(dupe) throw new Error(`"${dupe.name}" is already a supplier (${dupe.id}).`);
+    // Next number after the highest existing SUP-### (count+1 could reuse an id after a delete).
+    const max=suppliers.reduce((m,s)=>Math.max(m,+(String(s.id).match(/^SUP-(\d+)$/)?.[1]||0)),0);
+    const id=`SUP-${String(max+1).padStart(3,"0")}`;
+    const {error}=await _sb.from("suppliers").insert({id,name,contact:form.contact,phone:form.phone,qbo_vendor_id:(form.qbo_vendor_id||"").trim()||null});
+    if(error) throw new Error(error.message);
+    await logAudit("supplier_add","supplier",id,{name});
+    await fetchAll();
+  }
+  // Admin only (enforced in the UI).
+  async function updateSupplier(id,form){
+    const name=(form.name||"").trim();
+    if(!name) throw new Error("Supplier name is required.");
+    const dupe=supplierDupe(name,id);
+    if(dupe) throw new Error(`"${dupe.name}" is already a supplier (${dupe.id}).`);
+    const before=suppliers.find(s=>s.id===id)||{};
+    const next={name,contact:(form.contact||"").trim(),phone:(form.phone||"").trim(),qbo_vendor_id:(form.qbo_vendor_id||"").trim()||null};
+    const {error}=await _sb.from("suppliers").update(next).eq("id",id);
+    if(error) throw new Error(error.message);
+    const changes=Object.fromEntries(Object.keys(next).filter(k=>(before[k]||null)!==(next[k]||null)).map(k=>[k,{from:before[k]??null,to:next[k]}]));
+    await logAudit("supplier_edit","supplier",id,{name,changes});
+    await fetchAll();
+  }
+  // What still points at a supplier. A supplier can only be deleted when nothing does.
+  async function supplierUsage(id){
+    const count=async(t,col)=>{ const {count:n,error}=await _sb.from(t).select("*",{count:"exact",head:true}).eq(col,id); if(error) throw new Error(error.message); return n||0; };
+    const [links,stock,reqs,barcodes,pref,backup]=await Promise.all([
+      count("part_suppliers","supplier_id"),count("supplier_stock","supplier_id"),count("purchase_orders","supplier_id"),
+      count("mfg_barcodes","supplier_id"),count("part_procurement","preferred_supplier_id"),count("part_procurement","backup_supplier_id")]);
+    return {links,stock,reqs,barcodes,procurement:pref+backup};
+  }
+  async function deleteSupplier(id){
+    const u=await supplierUsage(id);
+    const used=[u.links&&`${u.links} linked part(s)`,u.stock&&`${u.stock} supplier stock record(s)`,u.reqs&&`${u.reqs} requisition(s)`,
+      u.barcodes&&`${u.barcodes} product barcode(s)`,u.procurement&&`${u.procurement} replenishment setting(s)`].filter(Boolean);
+    if(used.length) throw new Error(`Can't delete: this supplier is still used by ${used.join(", ")}. Move or unlink those first.`);
+    const sup=suppliers.find(s=>s.id===id)||{};
+    const {error}=await _sb.from("suppliers").delete().eq("id",id);
+    if(error) throw new Error(error.message);
+    await logAudit("supplier_delete","supplier",id,{name:sup.name,contact:sup.contact||null,phone:sup.phone||null,qbo_vendor_id:sup.qbo_vendor_id||null});
+    await fetchAll();
   }
   async function linkSupplier(partId,form){
     await _sb.from("part_suppliers").upsert({part_id:partId,supplier_id:form.supplierId,mfg_part_no:form.mfgPartNo,lead_days:+form.leadDays||0,unit_cost:+form.unitCost||0,...(form.shipsDirect!==undefined?{ships_direct:!!form.shipsDirect}:{})});
@@ -1174,7 +1216,7 @@ function useData() {
 
   return {fabricators,parts,suppliers,lps,labelQueue,mfgBarcodes,supplierStock,packingSlipTypes,customers,
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
-    loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,movePart,addSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
+    loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,movePart,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
       saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,assemblyLinesFor:(id)=>asmLines.filter(l=>l.assembly_part_id===id),updateListType,
       createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,substitutePart,queueItemLabels,updateLabelQueue,removeLabelQueue}};
@@ -3018,12 +3060,25 @@ function CustomerModal({ title, initialForm, customerId, actions, onClose }) {
 }
 
 // ─── Suppliers Tab ────────────────────────────────────────────────────────────
-function SuppliersTab({ suppliers, parts, actions }) {
+function SuppliersTab({ suppliers, parts, actions, isAdmin=false }) {
   const [showAdd,setShowAdd]=useState(false);
   const [showImport,setShowImport]=useState(false);
-  const [form,setForm]=useState({name:"",contact:"",phone:""});
+  const blank={name:"",contact:"",phone:"",qbo_vendor_id:""};
+  const [form,setForm]=useState(blank);
   const [saving,setSaving]=useState(false);
-  async function add(){if(!form.name)return;setSaving(true);await actions.addSupplier(form);setSaving(false);setForm({name:"",contact:"",phone:""});setShowAdd(false);}
+  const [editSup,setEditSup]=useState(null);     // supplier being edited (admin)
+  const [editForm,setEditForm]=useState(blank);
+  const [err,setErr]=useState("");
+  async function add(){if(!form.name.trim())return;setSaving(true);setErr("");
+    try{await actions.addSupplier(form);setForm(blank);setShowAdd(false);}catch(e){setErr(e.message);}setSaving(false);}
+  function openEdit(s){setErr("");setEditSup(s);setEditForm({name:s.name||"",contact:s.contact||"",phone:s.phone||"",qbo_vendor_id:s.qbo_vendor_id||""});}
+  async function saveEdit(){setSaving(true);setErr("");
+    try{await actions.updateSupplier(editSup.id,editForm);setEditSup(null);}catch(e){setErr(e.message);}setSaving(false);}
+  async function remove(s,linkedCount){
+    if(linkedCount>0){alert(`${s.name} is linked to ${linkedCount} part(s). Unlink those parts (or link them to the correct supplier) before deleting.`);return;}
+    if(!window.confirm(`Delete supplier ${s.name} (${s.id})?\n\nThis permanently removes the supplier record and can't be undone. It will be recorded in the audit log.`)) return;
+    try{await actions.deleteSupplier(s.id);}catch(e){alert(e.message);}
+  }
   return <div>
     <div style={{display:"flex",justifyContent:"flex-end",gap:10,marginBottom:18}}>
       <Btn variant="outline" onClick={()=>setShowImport(true)}>📂 Import CSV</Btn>
@@ -3037,9 +3092,15 @@ function SuppliersTab({ suppliers, parts, actions }) {
             <div>
               <div style={{fontWeight:800,fontSize:15,color:C.navy}}>{s.name}</div>
               <div style={{fontFamily:"monospace",fontSize:11,color:C.textLight,marginTop:2}}>{s.id}</div>
-              <div style={{display:"flex",gap:18,marginTop:8}}><span style={{fontSize:12,color:C.textMid}}>✉ {s.contact}</span><span style={{fontSize:12,color:C.textMid}}>📞 {s.phone}</span></div>
+              <div style={{display:"flex",gap:18,marginTop:8,flexWrap:"wrap"}}><span style={{fontSize:12,color:C.textMid}}>✉ {s.contact||"—"}</span><span style={{fontSize:12,color:C.textMid}}>📞 {s.phone||"—"}</span><span style={{fontSize:12,color:C.textMid}}>QBO: {s.qbo_vendor_id||<i>not linked</i>}</span></div>
             </div>
-            <div style={{textAlign:"right"}}><div style={{fontFamily:"monospace",fontSize:24,fontWeight:700,color:C.amber}}>{linked.length}</div><div style={{fontSize:11,color:C.textLight}}>linked SKUs</div></div>
+            <div style={{display:"flex",gap:12,alignItems:"flex-start"}}>
+              {isAdmin&&<div style={{display:"flex",gap:6}}>
+                <Btn variant="outline" style={{padding:"5px 10px",fontSize:12}} onClick={()=>openEdit(s)}>✏️ Edit</Btn>
+                <Btn variant="outline" style={{padding:"5px 10px",fontSize:12,color:C.red,borderColor:C.redBorder}} onClick={()=>remove(s,linked.length)}>🗑 Delete</Btn>
+              </div>}
+              <div style={{textAlign:"right"}}><div style={{fontFamily:"monospace",fontSize:24,fontWeight:700,color:C.amber}}>{linked.length}</div><div style={{fontSize:11,color:C.textLight}}>linked SKUs</div></div>
+            </div>
           </div>
           {linked.length>0&&<div style={{marginTop:12,paddingTop:12,borderTop:`1px solid ${C.border}`,display:"flex",flexWrap:"wrap",gap:6}}>
             {linked.map(p=><span key={p.id} style={{background:"#EBF2FA",color:C.navy,border:"1px solid #9DC3E6",borderRadius:3,padding:"2px 8px",fontSize:11,fontFamily:"monospace"}}>{p.id}</span>)}
@@ -3052,9 +3113,24 @@ function SuppliersTab({ suppliers, parts, actions }) {
         <Input label="Supplier Name" value={form.name} onChange={e=>setForm(f=>({...f,name:e.target.value}))}/>
         <Input label="Contact Email" value={form.contact} onChange={e=>setForm(f=>({...f,contact:e.target.value}))}/>
         <Input label="Phone" value={form.phone} onChange={e=>setForm(f=>({...f,phone:e.target.value}))}/>
+        <Input label="QBO Vendor" value={form.qbo_vendor_id} onChange={e=>setForm(f=>({...f,qbo_vendor_id:e.target.value}))} placeholder="Vendor name as it appears in QuickBooks"/>
+        {err&&<div style={{color:C.red,fontSize:12}}>{err}</div>}
         <div style={{display:"flex",gap:8,justifyContent:"flex-end",marginTop:6}}>
-          <Btn variant="outline" onClick={()=>setShowAdd(false)}>Cancel</Btn>
-          <Btn onClick={add} disabled={saving}>{saving?"Saving…":"Add Supplier"}</Btn>
+          <Btn variant="outline" onClick={()=>{setShowAdd(false);setErr("");}}>Cancel</Btn>
+          <Btn onClick={add} disabled={saving||!form.name.trim()}>{saving?"Saving…":"Add Supplier"}</Btn>
+        </div>
+      </div>
+    </Modal>}
+    {editSup&&<Modal title={`Edit Supplier · ${editSup.id}`} onClose={()=>setEditSup(null)}>
+      <div style={{display:"grid",gap:14}}>
+        <Input label="Supplier Name *" value={editForm.name} onChange={e=>setEditForm(f=>({...f,name:e.target.value}))}/>
+        <Input label="Contact Email" value={editForm.contact} onChange={e=>setEditForm(f=>({...f,contact:e.target.value}))}/>
+        <Input label="Phone" value={editForm.phone} onChange={e=>setEditForm(f=>({...f,phone:e.target.value}))}/>
+        <Input label="QBO Vendor" value={editForm.qbo_vendor_id} onChange={e=>setEditForm(f=>({...f,qbo_vendor_id:e.target.value}))} placeholder="Vendor name as it appears in QuickBooks"/>
+        {err&&<div style={{color:C.red,fontSize:12}}>{err}</div>}
+        <div style={{display:"flex",gap:8,justifyContent:"flex-end",marginTop:6}}>
+          <Btn variant="outline" onClick={()=>setEditSup(null)}>Cancel</Btn>
+          <Btn onClick={saveEdit} disabled={saving||!editForm.name.trim()}>{saving?"Saving…":"Save Changes"}</Btn>
         </div>
       </div>
     </Modal>}
@@ -5660,7 +5736,7 @@ function MainApp({ user, onSignOut }) {
         {loading?<Spinner text="Loading from Supabase…"/>
           :tab==="scan"?<ScanTab orders={orders} onOpenLabels={()=>setTab("binlabels")} purchaseOrders={purchaseOrders} poLines={poLines} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} lps={lps} mfgBarcodes={mfgBarcodes} actions={actions}/>
           :tab==="parts"?<PartsTab partFocus={partFocus} onPartFocusDone={()=>setPartFocus(null)} lps={lps} onOpenLabels={()=>setTab("binlabels")} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions}/>
-          :tab==="suppliers"?<SuppliersTab suppliers={suppliers} parts={parts} actions={actions}/>
+          :tab==="suppliers"?<SuppliersTab suppliers={suppliers} parts={parts} actions={actions} isAdmin={isAdmin}/>
           :tab==="customers"?<CustomersTab customers={customers} lps={lps} actions={actions}/>
           :tab==="inventory"?<InventoryTab parts={parts} suppliers={suppliers} replen={replen} onOpenReplenishment={()=>setTab("replenish")} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions} lps={lps} onOpenLabels={()=>setTab("binlabels")} isAdmin={isAdmin} orders={orders} packingLines={packingLines} userEmail={user?.email}/>
           :tab==="lp"?<LicensePlatesTab fabricators={fabricators} lps={lps} supply={{orders,purchaseOrders,poLines}} parts={parts} customers={customers} packingSlipTypes={packingSlipTypes} mfgBarcodes={mfgBarcodes} actions={actions} focus={lpFocus} onFocusDone={()=>setLpFocus(null)} onOpenOrder={openOrder}/>
