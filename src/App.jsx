@@ -1,7 +1,7 @@
 // ChlorTainer Inventory System v2.1
 import { useState, useEffect, useRef, useMemo, useId, Component } from "react";
 import { forecast, FIRM_STATUSES } from "./replenishment.js";
-import BinLabelsTab, { LP_LABEL_SIZES, lpBoxes, printLpLabels } from "./BinLabels.jsx";
+import BinLabelsTab, { LP_LABEL_SIZES, lpBoxes, printLpLabels, partsNeedingNewLabels, newLabelCutoff, printBinLabelsBatch, binLabelStockName } from "./BinLabels.jsx";
 import { parseSlip, guessListType, matchPart, matchPartScheme, similarity } from "./slipParser.js";
 import { exportInventoryWorkbook } from "./inventoryExport.js";
 
@@ -2504,7 +2504,12 @@ function BulkPlaceModal({ list, parts, actions, onClose }){
     setBusy(false);
   }
   return <Modal title={`📍 Place ${list.length} part${list.length===1?"":"s"}`} width={560} onClose={()=>!busy&&onClose()}>
-    {res?<div style={{display:"grid",gap:14}}><BulkResult res={res}/><div style={{display:"flex",justifyContent:"flex-end"}}><Btn variant="navy" onClick={onClose}>Done</Btn></div></div>
+    {res?<div style={{display:"grid",gap:14}}><BulkResult res={res}/>
+      {res.ok.length>0&&<div style={{fontSize:12,color:C.textLight}}>Prints on {binLabelStockName()} (change it on the Bin Labels tab).</div>}
+      <div style={{display:"flex",gap:8,justifyContent:"flex-end",flexWrap:"wrap"}}>
+        {res.ok.length>0&&<Btn variant="outline" onClick={()=>printBinLabelsBatch(parts.filter(p=>res.ok.includes(p.id)))}>🖨️ Print {res.ok.length} bin label{res.ok.length===1?"":"s"}</Btn>}
+        <Btn variant="navy" onClick={onClose}>Done</Btn>
+      </div></div>
     :<div style={{display:"grid",gap:14}}>
       <div style={{fontSize:13,color:C.textMid,display:"grid",gap:3}}>{list.map(p=><div key={p.id}><code style={{color:C.navy,fontWeight:700}}>{p.id}</code> {p.description}</div>)}</div>
       <div style={{background:C.offWhite,border:`1px solid ${C.border}`,borderRadius:7,padding:14}}>
@@ -2536,6 +2541,9 @@ function StagingPanel({ parts, lps, actions, onOpen }){
     <Btn variant="navy" onClick={()=>onOpen(p)} style={{padding:"6px 12px",fontSize:12,flexShrink:0}}>📍 Place</Btn>
   </div>;
   const old=p=>Date.now()-new Date(p.move_pending_at)>7*86400000;
+  const cut=newLabelCutoff();
+  const newLabels=partsNeedingNewLabels(parts,cut.at);
+  const printNew=()=>{ if(window.confirm(`Print ${newLabels.length} bin label${newLabels.length===1?"":"s"} in rack order on ${binLabelStockName()}?\n\n${newLabels.map(p=>`${p.location}  ${p.id}`).join("\n")}`)) printBinLabelsBatch(newLabels); };
   return <div style={{background:staged.length?C.warnBg:C.offWhite,border:`1.5px solid ${staged.length?C.warnBdr:C.border}`,borderRadius:8,padding:14,marginBottom:16}}>
     <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:staged.length||showHomeless?10:0}}>
       <div style={{flex:1,minWidth:200,fontSize:13,fontWeight:800,color:staged.length?C.warnText:C.navy}}>
@@ -2545,6 +2553,7 @@ function StagingPanel({ parts, lps, actions, onOpen }){
         </button>}
       </div>
       {chosen.length>0&&<Btn variant="navy" onClick={()=>setPlacing(chosen)} style={{padding:"6px 12px",fontSize:12}}>📍 Place {chosen.length} selected…</Btn>}
+      {newLabels.length>0&&<Btn variant="outline" onClick={printNew} style={{padding:"6px 12px",fontSize:12}} title={`Parts placed or changed ${cut.text}`}>🖨️ Print {newLabels.length} new bin label{newLabels.length===1?"":"s"}</Btn>}
       <Btn variant="outline" onClick={()=>setStaging(true)} style={{padding:"6px 12px",fontSize:12}}>📦 Send a bin / shelf / rack to staging</Btn>
     </div>
     {staged.length>0&&<div style={{display:"grid",gap:6}}>

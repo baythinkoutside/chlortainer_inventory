@@ -347,6 +347,38 @@ export async function printBinLabels(list, sizeKey, opts, autoPrint = true) {
   w.document.close();
 }
 
+// ─── Relocation batch ────────────────────────────────────────────────────────
+// After parts are placed in new bins, print their bin labels in one batch from the Staging panel,
+// using this device's saved bin-label stock and options. Printing stamps "last bin label print",
+// so the Bin Labels tab's "Changed since last bin label print" filter stays in step.
+function savedBinSetup() {
+  const prefs = loadPrefs();
+  const sizeKey = prefs.sizeKey && LABEL_SIZES[prefs.sizeKey] && kindOf(LABEL_SIZES[prefs.sizeKey]) === "bin" ? prefs.sizeKey : "avery5163";
+  return { prefs, sizeKey, size: LABEL_SIZES[sizeKey] };
+}
+export function binLabelStockName() { return savedBinSetup().size.name; }
+// Since the last bin label print on this device, or since midnight today if it has never printed.
+export function newLabelCutoff() {
+  const { prefs } = savedBinSetup();
+  const t = prefs.lastBinPrint ? new Date(prefs.lastBinPrint) : null;
+  if (t && !isNaN(t)) return { at: t, text: "since the last bin label print" };
+  const d = new Date(); d.setHours(0, 0, 0, 0);
+  return { at: d, text: "today" };
+}
+// Parts in a bin whose label content changed after the cutoff (placed, moved, renamed…).
+export function partsNeedingNewLabels(parts, cutoff = newLabelCutoff().at) {
+  return parts.filter((p) => p.active !== false && !p.move_pending_at && String(p.location || "").trim() &&
+    p.label_changed_at && new Date(p.label_changed_at) >= cutoff).sort(byLoc);
+}
+export function printBinLabelsBatch(parts) {
+  const { prefs, sizeKey, size } = savedBinSetup();
+  const all = { ...(prefs.cal ? { avery5160adj: prefs.cal } : {}), ...(prefs.cals || {}) };
+  const cal = cleanCal(all[sizeKey], defCal(size));
+  savePrefs({ ...prefs, lastBinPrint: new Date().toISOString() });
+  return printBinLabels([...parts].sort(byLoc), sizeKey,
+    { showPhoto: prefs.showPhoto ?? true, showMin: prefs.showMin ?? true, showLoc: prefs.showLoc ?? true, skip: 0, cal }, true);
+}
+
 // ─── Item label print queue ──────────────────────────────────────────────────
 // Received stock is added here (Scan → Receive Stock, PO receiving). Shared across devices,
 // so parts can be received on a phone and the labels printed at the label printer.
@@ -455,7 +487,7 @@ export default function BinLabelsTab({ parts, allParts = parts, labelQueue = [],
   const zoneCount = useMemo(() => { const c = {}; parts.forEach((p) => { const z = zoneOf(p.location); c[z] = (c[z] || 0) + 1; }); return c; }, [parts]);
   const cats = useMemo(() => [...new Set(parts.map((p) => p.category).filter(Boolean))].sort(), [parts]);
   const shown = sorted.filter((p) =>
-    (!cutoff || (p.label_changed_at && new Date(p.label_changed_at) >= cutoff)) &&
+    (!cutoff || (p.label_changed_at && new Date(p.label_changed_at) >= cutoff && String(p.location || "").trim())) &&
     (!zone || zoneOf(p.location) === zone) &&
     (!cat || p.category === cat) &&
     (!q || `${p.id} ${p.new_part_no || ""} ${p.legacy_part_no || ""} ${p.description}`.toLowerCase().includes(q.toLowerCase())));
