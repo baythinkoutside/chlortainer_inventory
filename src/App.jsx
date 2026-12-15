@@ -517,8 +517,24 @@ function useData() {
     await fetchAll();
   }
   async function linkSupplier(partId,form){
-    await _sb.from("part_suppliers").upsert({part_id:partId,supplier_id:form.supplierId,mfg_part_no:form.mfgPartNo,lead_days:+form.leadDays||0,unit_cost:+form.unitCost||0,...(form.shipsDirect!==undefined?{ships_direct:!!form.shipsDirect}:{})});
-    await logAudit("supplier_link","part",partId,{supplier_id:form.supplierId,mfg_part_no:form.mfgPartNo});
+    await dbRun(_sb.from("part_suppliers").upsert({part_id:partId,supplier_id:form.supplierId,mfg_part_no:form.mfgPartNo||null,lead_days:+form.leadDays||0,unit_cost:+form.unitCost||0,...(form.shipsDirect!==undefined?{ships_direct:!!form.shipsDirect}:{})}));
+    await logAudit("supplier_link","part",partId,{supplier_id:form.supplierId,mfg_part_no:form.mfgPartNo,ships_direct:!!form.shipsDirect});
+    await afterDirectChange(partId);
+  }
+  // Turn drop-ship on or off for every supplier link of a part (the Ships from box and each supplier row).
+  async function setShipsDirect(partId,on,supplierId=null){
+    let q=_sb.from("part_suppliers").update({ships_direct:!!on}).eq("part_id",partId);
+    if(supplierId) q=q.eq("supplier_id",supplierId);
+    await dbRun(q);
+    await logAudit("supplier_link","part",partId,{ships_direct:!!on,supplier_id:supplierId||"all"});
+    await afterDirectChange(partId);
+  }
+  // A part that now ships direct from every supplier never comes to TGO: take it out of staging and its bin.
+  async function afterDirectChange(partId){
+    const {data:ls}=await _sb.from("part_suppliers").select("ships_direct").eq("part_id",partId);
+    if((ls||[]).length>0&&ls.every(l=>l.ships_direct))
+      await dbRun(_sb.from("parts").update({location:null,move_pending_at:null,move_from:null,move_pending_by:null}).eq("id",partId));
+    await fetchAll();
   }
   async function unlinkSupplier(partId,supplierId){
     await _sb.from("part_suppliers").delete().eq("part_id",partId).eq("supplier_id",supplierId);
@@ -1267,7 +1283,7 @@ function useData() {
 
   return {fabricators,parts,suppliers,lps,labelQueue,mfgBarcodes,supplierStock,packingSlipTypes,customers,
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
-    loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,setStockedAt,setFabStock,moveFabStock,allFabricators:fabricators,movePart,movePartsBulk,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
+    loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,setShipsDirect,setStockedAt,setFabStock,moveFabStock,allFabricators:fabricators,movePart,movePartsBulk,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
       saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,assemblyLinesFor:(id)=>asmLines.filter(l=>l.assembly_part_id===id),updateListType,
       createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,substitutePart,queueItemLabels,updateLabelQueue,removeLabelQueue}};
@@ -1702,21 +1718,27 @@ function StockCountForm(props){
 function ShipsFromControl({ part, actions }){
   const fabs=(actions.allFabricators||[]).filter(f=>f.active);
   const [want,setWant]=useState(null); const [fab,setFab]=useState(""); const [busy,setBusy]=useState(false); const [err,setErr]=useState("");
-  const cur=part.atFab?"fabricator":"warehouse";
+  const cur=part.atFab?"fabricator":part.directFrom?"direct":"warehouse";
+  const hasSup=(part.suppliers||[]).length>0;
   async function apply(to){
     setBusy(true); setErr("");
-    try{ await actions.setStockedAt(part.id,to,{fabricatorId:fab||null}); setWant(null); setFab(""); }catch(e){ setErr(e.message||String(e)); }
+    try{
+      if(cur==="direct"&&to!=="direct") await actions.setShipsDirect(part.id,false);
+      if(to==="direct"&&cur==="fabricator") await actions.setStockedAt(part.id,"warehouse");
+      if(to==="direct") await actions.setShipsDirect(part.id,true);
+      else if(to!==cur&&!(cur==="direct"&&to==="warehouse")) await actions.setStockedAt(part.id,to,{fabricatorId:fab||null});
+      setWant(null); setFab("");
+    }catch(e){ setErr(e.message||String(e)); }
     setBusy(false);
   }
   return <div style={{border:`1px solid ${C.border}`,borderRadius:7,padding:"8px 12px",fontSize:13,display:"grid",gap:8}}>
     <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
       <b style={{color:C.navy}}>Ships from:</b>
-      {part.directFrom&&!part.atFab
-        ? <span style={{color:C.amber,fontWeight:700}}>🚚 Direct from {part.directFrom} <span style={{fontWeight:400,color:C.textLight}}>(set by "Ships direct" on its supplier below)</span></span>
-        : <select value={want??cur} disabled={busy} onChange={e=>setWant(e.target.value===cur?null:e.target.value)} style={{...inputStyle,width:"auto",padding:"4px 8px"}}>
-            <option value="warehouse">TGO warehouse</option>
-            <option value="fabricator">Fabricator stock (vessel manufacturers)</option>
-          </select>}
+      <select value={want??cur} disabled={busy} onChange={e=>setWant(e.target.value===cur?null:e.target.value)} style={{...inputStyle,width:"auto",padding:"4px 8px"}}>
+        <option value="warehouse">TGO warehouse</option>
+        <option value="direct">{part.directFrom?`Direct from ${part.directFrom}`:"Direct from supplier (drop-ship)"}</option>
+        <option value="fabricator">Fabricator stock (vessel manufacturers)</option>
+      </select>
     </div>
     {want==="fabricator"&&<div style={{display:"grid",gap:6,background:"#E8F0FA",borderRadius:6,padding:8}}>
       <div>It will lose its bin{part.location?` (${part.location})`:""}, drop off the no-bin list, and get a count at each fabricator instead. Orders will ship it from a fabricator, never picked here.</div>
@@ -1724,7 +1746,17 @@ function ShipsFromControl({ part, actions }){
         <select value={fab} onChange={e=>setFab(e.target.value)} style={{...inputStyle,width:"auto",padding:"4px 8px"}}><option value="">choose…</option>{fabs.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></label>}
       <div style={{display:"flex",gap:8}}><Btn disabled={busy} style={{padding:"5px 12px",fontSize:12}} onClick={()=>apply("fabricator")}>Make it fabricator stock</Btn><Btn variant="outline" style={{padding:"5px 12px",fontSize:12}} onClick={()=>setWant(null)}>Cancel</Btn></div>
     </div>}
-    {want==="warehouse"&&<div style={{display:"grid",gap:6,background:C.warnBg,borderRadius:6,padding:8,color:C.warnText}}>
+    {want==="direct"&&<div style={{display:"grid",gap:6,background:"#FEF3DC",borderRadius:6,padding:8,color:"#8A5A00"}}>
+      {hasSup?<>
+        <div>Every supplier on this part will be set to ship direct. It leaves staging and its bin, and orders will never pick it.</div>
+        <div style={{display:"flex",gap:8}}><Btn disabled={busy} style={{padding:"5px 12px",fontSize:12}} onClick={()=>apply("direct")}>Make it drop-ship</Btn><Btn variant="outline" style={{padding:"5px 12px",fontSize:12}} onClick={()=>setWant(null)}>Cancel</Btn></div>
+      </>:<div>Link its supplier first (Suppliers, + Link Supplier below) and tick "Ships direct". <button onClick={()=>setWant(null)} style={{border:"none",background:"none",textDecoration:"underline",cursor:"pointer",color:"inherit"}}>OK</button></div>}
+    </div>}
+    {want==="warehouse"&&cur==="direct"&&<div style={{display:"grid",gap:6,background:C.warnBg,borderRadius:6,padding:8,color:C.warnText}}>
+      <div>Its suppliers will stop shipping direct, so it will need a bin and a count.</div>
+      <div style={{display:"flex",gap:8}}><Btn disabled={busy} style={{padding:"5px 12px",fontSize:12}} onClick={()=>apply("warehouse")}>Keep it in the warehouse</Btn><Btn variant="outline" style={{padding:"5px 12px",fontSize:12}} onClick={()=>setWant(null)}>Cancel</Btn></div>
+    </div>}
+    {want==="warehouse"&&cur==="fabricator"&&<div style={{display:"grid",gap:6,background:C.warnBg,borderRadius:6,padding:8,color:C.warnText}}>
       <div>The fabricator counts will be cleared and warehouse stock starts at 0, so count it in and give it a bin.</div>
       <div style={{display:"flex",gap:8}}><Btn disabled={busy} style={{padding:"5px 12px",fontSize:12}} onClick={()=>apply("warehouse")}>Move it back to the warehouse</Btn><Btn variant="outline" style={{padding:"5px 12px",fontSize:12}} onClick={()=>setWant(null)}>Cancel</Btn></div>
     </div>}
@@ -2836,7 +2868,14 @@ function PartDetailModal({ part, suppliers, parts, mfgBarcodes, supplierStock, a
     setEditStock(false);
   }
 
-  async function addSup(){if(!addSupForm.supplierId||!addSupForm.mfgPartNo)return;setSaving(true);await actions.linkSupplier(live.id,addSupForm);setSaving(false);setAddSupForm({supplierId:"",mfgPartNo:"",leadDays:"",unitCost:"",shipsDirect:false});}
+  const [supErr,setSupErr]=useState("");
+  async function addSup(){
+    if(!addSupForm.supplierId){ setSupErr("Choose a supplier first."); return; }
+    setSaving(true); setSupErr("");
+    try{ await actions.linkSupplier(live.id,addSupForm); setAddSupForm({supplierId:"",mfgPartNo:"",leadDays:"",unitCost:"",shipsDirect:false}); }
+    catch(e){ setSupErr("Could not save: "+(e.message||e)); }
+    setSaving(false);
+  }
   async function removeSup(sid){setSaving(true);await actions.unlinkSupplier(live.id,sid);setSaving(false);}
   async function addBc(){if(!addBcForm.barcode)return;setSaving(true);try{await actions.addMfgBarcode(live.id,addBcForm.supplierId||null,addBcForm.barcode,addBcForm.description);}catch(e){alert("Barcode already exists: "+addBcForm.barcode);}setSaving(false);setAddBcForm({barcode:"",supplierId:"",description:""});setScanningBc(false);}
   async function deleteBc(id){setSaving(true);await actions.deleteMfgBarcode(id);setSaving(false);}
@@ -2992,7 +3031,7 @@ function PartDetailModal({ part, suppliers, parts, mfgBarcodes, supplierStock, a
             <div>
               <div style={{fontWeight:700,fontSize:13,color:C.navy}}>{sup?.name||s.supplierId}</div>
               <div style={{fontFamily:"monospace",fontSize:12,color:C.textMid,marginTop:3}}>{s.mfgPartNo}</div>
-              <div style={{display:"flex",gap:14,marginTop:6}}><span style={{fontSize:11,color:C.textLight}}>⏱ {s.leadDays}d lead</span>{s.shipsDirect&&<Badge color="amber">Ships direct</Badge>}<span style={{fontSize:11,color:C.greenText,fontWeight:700}}>${(+s.unitCost).toFixed(2)} / {live.uom}</span></div>
+              <div style={{display:"flex",gap:14,marginTop:6}}><span style={{fontSize:11,color:C.textLight}}>⏱ {s.leadDays}d lead</span><label style={{display:"inline-flex",alignItems:"center",gap:4,fontSize:11,color:s.shipsDirect?C.amber:C.textMid,fontWeight:s.shipsDirect?700:400,cursor:"pointer"}}><input type="checkbox" checked={!!s.shipsDirect} disabled={saving} onChange={async e=>{ setSaving(true); try{ await actions.setShipsDirect(live.id,e.target.checked,s.supplierId); }catch(x){ setSupErr("Could not save: "+(x.message||x)); } setSaving(false); }}/>Ships direct</label><span style={{fontSize:11,color:C.greenText,fontWeight:700}}>${(+s.unitCost).toFixed(2)} / {live.uom}</span></div>
             </div>
             <Btn variant="danger" style={{padding:"4px 10px",fontSize:11}} disabled={saving} onClick={()=>removeSup(s.supplierId)}>Remove</Btn>
           </div>
@@ -3001,12 +3040,13 @@ function PartDetailModal({ part, suppliers, parts, mfgBarcodes, supplierStock, a
           <div style={{fontSize:12,fontWeight:700,color:C.navy,marginBottom:10}}>+ Link Supplier</div>
           <div style={{display:"grid",gap:8}}>
             <Sel value={addSupForm.supplierId} onChange={e=>setAddSupForm(f=>({...f,supplierId:e.target.value}))}><option value="">Select supplier…</option>{avail.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}</Sel>
-            <Input placeholder="Mfg Part No." value={addSupForm.mfgPartNo} onChange={e=>setAddSupForm(f=>({...f,mfgPartNo:e.target.value}))}/>
+            <Input placeholder="Mfg Part No. (optional)" value={addSupForm.mfgPartNo} onChange={e=>setAddSupForm(f=>({...f,mfgPartNo:e.target.value}))}/>
             <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:8}}>
               <Input placeholder="Lead days" type="number" value={addSupForm.leadDays} onChange={e=>setAddSupForm(f=>({...f,leadDays:e.target.value}))}/>
               <label style={{display:"flex",alignItems:"center",gap:6,fontSize:12,color:C.textMid,gridColumn:"1 / -1"}}><input type="checkbox" checked={!!addSupForm.shipsDirect} onChange={e=>setAddSupForm(f=>({...f,shipsDirect:e.target.checked}))}/> Ships direct from supplier to the fabricator (never held in TGO stock)</label>
               <Input placeholder="Unit cost $" type="number" value={addSupForm.unitCost} onChange={e=>setAddSupForm(f=>({...f,unitCost:e.target.value}))}/>
             </div>
+            {supErr&&<div style={{color:C.red,fontSize:12}}>⚠ {supErr}</div>}
             <Btn disabled={saving} onClick={addSup}>{saving?"Saving…":"Add Supplier Link"}</Btn>
           </div>
         </div>}
