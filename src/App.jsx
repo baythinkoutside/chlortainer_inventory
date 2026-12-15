@@ -326,7 +326,7 @@ function useData() {
   const fetchAll = async () => {
     const sb = _sb;
     const [{data:sups},{data:rawParts},{data:links},{data:plates},{data:barcodes},{data:supStock},{data:pst},{data:custs},
-           {data:vms},{data:cls},{data:ords},{data:ols},{data:kits},{data:kls},{data:mls},{data:procs},{data:pos},{data:pols},{data:fabs}] = await Promise.all([
+           {data:vms},{data:cls},{data:ords},{data:ols},{data:kits},{data:kls},{data:mls},{data:procs},{data:pos},{data:pols},{data:fabs},{data:fabStockRows}] = await Promise.all([
       sb.from("suppliers").select("*").order("name"),
       sb.from("parts").select("*").order("id"),
       sb.from("part_suppliers").select("*"),
@@ -346,12 +346,15 @@ function useData() {
       sb.from("purchase_orders").select("*").order("created_at",{ascending:false}),
       sb.from("purchase_order_lines").select("*").order("created_at"),
       sb.from("fabricators").select("*").order("name"),
+      sb.from("fabricator_stock").select("*"),   // empty (error ignored) until the fabricator-stock migration is in
     ]);
     const stitched=(rawParts||[]).map(p=>{
       const ls=(links||[]).filter(l=>l.part_id===p.id);
       // Ships direct = every supplier link ships direct (never held in TGO stock, never picked here).
       const directFrom=ls.length>0&&ls.every(l=>l.ships_direct)?((sups||[]).find(x=>x.id===ls[0].supplier_id)?.name||ls[0].supplier_id):null;
-      return {...p,minStock:p.min_stock,directFrom,
+      // Fabricator stock = kept and shipped by vessel manufacturers, never on TGO racks; one count per fabricator.
+      const fabStock=p.stocked_at==="fabricator"?(fabStockRows||[]).filter(r=>r.part_id===p.id).map(r=>({...r,name:(fabs||[]).find(f=>f.id===r.fabricator_id)?.name||r.fabricator_id})):[];
+      return {...p,minStock:p.min_stock,directFrom:p.stocked_at==="fabricator"?null:directFrom,atFab:p.stocked_at==="fabricator",fabStock,
         suppliers:ls.map(l=>({supplierId:l.supplier_id,mfgPartNo:l.mfg_part_no,leadDays:l.lead_days,unitCost:parseFloat(l.unit_cost),shipsDirect:!!l.ships_direct}))};
     });
     setSuppliers(sups||[]);
@@ -551,14 +554,7 @@ function useData() {
       const q=Math.ceil((+qty)||0); if(q<=0) return;
       const key=`${list}|${partId}`;
       if(map.has(key)){ map.get(key).qty+=q; return; }
-      const links=p.suppliers||[];
-      const direct=links.length>0&&links.every(x=>x.shipsDirect);
-      const it={partId,qty:q,picked:0,list,box:"",source:direct?"direct":"warehouse",seq:map.size+1};
-      if(direct){
-        const sup=suppliers.find(x=>x.id===links[0].supplierId);
-        it.supplier=sup?.name||links[0].supplierId; it.direct_status="To order";
-      }
-      map.set(key,it);
+      map.set(key,{...newLpLine(p,partId,q,{list}),seq:map.size+1});
     };
     const pl=plOverride||packingLines.filter(l=>l.order_id===order.id);
     if(pl.length>0){
@@ -598,7 +594,7 @@ function useData() {
       } else if(picked>0){ keptPicked.push({partId:it.partId,picked}); next.push(it); }
       else removed.push({partId:it.partId,qty:it.qty});
     });
-    want.forEach(w=>{ if(!cur.some(it=>key(it)===key(w))){ added.push({partId:w.partId,qty:w.qty,direct:w.source==="direct"}); next.push(w); } });
+    want.forEach(w=>{ if(!cur.some(it=>key(it)===key(w))){ added.push({partId:w.partId,qty:w.qty,direct:w.source==="direct",fromFab:w.source==="fabricator"}); next.push(w); } });
     return {next,added,changed,removed,keptPicked,changes:added.length+changed.length+removed.length};
   }
 
@@ -610,7 +606,7 @@ function useData() {
     const cust=customers.find(c=>c.id===order.customer_id);
     const id=await createLP({type:"Outbound",destination:[cust?.name,order.project_name].filter(Boolean).join(" - ")||order.id,status:"Open",quote_number:order.quote_number,po_number:order.po_number,customer_id:order.customer_id,order_id:order.id},items);
     await fetchAll();
-    return {id,lines:items.length,direct:items.filter(i=>i.source==="direct").length,skipped,fromPacking};
+    return {id,lines:items.length,direct:items.filter(i=>i.source==="direct").length,fromFab:items.filter(i=>i.source==="fabricator").length,skipped,fromPacking};
   }
   // ── Import a QuickBooks sales order / packing slip PDF ─────────────────────
   // One pass: customer (existing or new) → maintenance order with ship-to → original PDF saved →
@@ -694,7 +690,7 @@ function useData() {
   // cancelled LP, returns the stock exactly where it came from.
   // A part can sit on several lines of one LP (one per packing list). lineIdx targets one line exactly;
   // otherwise a scan fills the first warehouse line of that part that is not yet full.
-  const pickable=i=>i.source!=="direct"&&!i.no_stock;
+  const pickable=isWarehouseLine;
   async function pickLpItem(lpId, items, partId, qty=1, lineIdx=null){
     let idx=lineIdx!=null?lineIdx:items.findIndex(i=>i.partId===partId&&pickable(i)&&(i.picked||0)<i.qty);
     if(idx<0) idx=items.findIndex(i=>i.partId===partId&&pickable(i));
@@ -762,7 +758,7 @@ function useData() {
   async function releasePicks(lpId, items){
     const out=[];
     for(const it of items||[]){
-      if((it.picked||0)>0&&!it.no_stock&&it.source!=="direct") await restoreStock(it.partId,it.picks||[{supplierId:null,qty:it.picked}],lpId,"lp_cancel");
+      if((it.picked||0)>0&&isWarehouseLine(it)) await restoreStock(it.partId,it.picks||[{supplierId:null,qty:it.picked}],lpId,"lp_cancel");
       out.push({...it,picked:0,picks:[]});
     }
     return out;
@@ -839,7 +835,7 @@ function useData() {
       for(const it of items){
         if(it.partId!==fromPartId){ next.push(it); continue; }
         const picked=+it.picked||0;
-        if(picked>0&&!it.no_stock&&it.source!=="direct"){
+        if(picked>0&&isWarehouseLine(it)){
           await restoreStock(fromPartId,it.picks?.length?it.picks:[{supplierId:null,qty:picked}],lp.id,"lp_substitute");
           summary.returned+=picked;
         }
@@ -847,14 +843,14 @@ function useData() {
         if(twinIdx>=0){ next[twinIdx]={...next[twinIdx],qty:(+next[twinIdx].qty||0)+(+it.qty||0)}; toPick.push({idx:twinIdx,qty:picked}); }
         else {
           const extra={list:it.list,box:it.box||"",substituted_from:fromPartId};
-          next.push(newLpLine(toPart,toPartId,it.qty,extra));
+          next.push(newLpLine(toPart,toPartId,it.qty,extra,lp.fabricator_id));
           toPick.push({idx:next.length-1,qty:picked});
         }
       }
       await dbRun(_sb.from("license_plates").update({items:next}).eq("id",lp.id));
       await logAudit("lp_edit","license_plate",lp.id,{before:{items},after:{items:next},substitute:{from:fromPartId,to:toPartId,order_id:orderId,reason:reason||null}});
       summary.lps.push(lp.id);
-      if(pickNow&&!toPart.directFrom) for(const t of toPick){
+      if(pickNow&&!toPart.directFrom&&!toPart.atFab) for(const t of toPick){
         if(!(t.qty>0)) continue;
         try{ next=await pickLpItem(lp.id,next,toPartId,t.qty,t.idx); summary.picked+=t.qty; }
         catch(e){ summary.pick_errors.push(`${lp.id}: ${e.message||e}`); }
@@ -904,6 +900,50 @@ function useData() {
     await logAudit("stock_adjust","part",partId,{from:before,to:counted,variance:delta,source:"count",reason,note:note||null});
     await fetchAll();
     return {before,counted,delta};
+  }
+
+  // ─── Fabricator stock ─────────────────────────────────────────────────────
+  // Parts kept and shipped by the vessel manufacturers, never on TGO racks. Each fabricator has
+  // its own count; the database keeps parts.stock equal to the total, and takes a plate's lines
+  // off the shipping fabricator's count when the plate is marked Shipped.
+  async function setStockedAt(partId, where, {fabricatorId=null}={}){
+    const part=parts.find(p=>p.id===partId); if(!part) throw new Error("Part not found.");
+    if(where==="fabricator"){
+      const carry=+part.stock||0;
+      if(carry>0&&!fabricatorId) throw new Error("Choose which fabricator has the current stock.");
+      await dbRun(_sb.from("parts").update({stocked_at:"fabricator",location:null,move_pending_at:null,move_from:null,move_pending_by:null}).eq("id",partId));
+      if(fabricatorId) await dbRun(_sb.from("fabricator_stock").upsert({part_id:partId,fabricator_id:fabricatorId,qty:carry,updated_at:new Date().toISOString(),updated_by:getCurrentUser()?.email||null}));
+      await logAudit("stocked_at","part",partId,{to:"fabricator",bin_was:part.location||null,stock:carry,fabricator:fabricatorId});
+    } else {
+      const total=(part.fabStock||[]).reduce((s,r)=>s+(+r.qty||0),0);
+      await dbRun(_sb.from("parts").update({stocked_at:"warehouse",stock:0}).eq("id",partId));
+      await dbRun(_sb.from("fabricator_stock").delete().eq("part_id",partId));
+      await logAudit("stocked_at","part",partId,{to:"warehouse",fabricator_total_was:total,note:"Warehouse stock starts at 0; count it in."});
+    }
+    await fetchAll();
+  }
+  async function setFabStock(partId, fabricatorId, qty, {counted=true, note=""}={}){
+    qty=Math.round(+qty); if(!Number.isFinite(qty)||qty<0) throw new Error("Enter a quantity of 0 or more.");
+    const cur=parts.find(p=>p.id===partId)?.fabStock?.find(r=>r.fabricator_id===fabricatorId);
+    const now=new Date().toISOString();
+    await dbRun(_sb.from("fabricator_stock").upsert({part_id:partId,fabricator_id:fabricatorId,qty,updated_at:now,updated_by:getCurrentUser()?.email||null,...(counted?{counted_at:now}:{counted_at:cur?.counted_at||null})}));
+    await logAudit("fab_stock_count","part",partId,{fabricator:fabricatorId,from:cur?.qty??0,to:qty,variance:qty-(cur?.qty??0),note:note||null});
+    await fetchAll();
+  }
+  async function moveFabStock(partId, fromFab, toFab, qty, note=""){
+    qty=Math.round(+qty);
+    const part=parts.find(p=>p.id===partId);
+    const from=part?.fabStock?.find(r=>r.fabricator_id===fromFab);
+    if(!fromFab||!toFab||fromFab===toFab) throw new Error("Choose two different fabricators.");
+    if(!(qty>0)) throw new Error("Enter how many moved.");
+    if(qty>(from?.qty||0)) throw new Error(`${from?.name||fromFab} only has ${from?.qty||0}.`);
+    const to=part?.fabStock?.find(r=>r.fabricator_id===toFab);
+    const now=new Date().toISOString(), by=getCurrentUser()?.email||null;
+    await dbRun(_sb.from("fabricator_stock").upsert([
+      {part_id:partId,fabricator_id:fromFab,qty:from.qty-qty,counted_at:from.counted_at||null,updated_at:now,updated_by:by},
+      {part_id:partId,fabricator_id:toFab,qty:(to?.qty||0)+qty,counted_at:to?.counted_at||null,updated_at:now,updated_by:by}]));
+    await logAudit("fab_stock_move","part",partId,{from:fromFab,to:toFab,qty,note:note||null});
+    await fetchAll();
   }
 
   // ─── Assemblies ───────────────────────────────────────────────────────────
@@ -1227,7 +1267,7 @@ function useData() {
 
   return {fabricators,parts,suppliers,lps,labelQueue,mfgBarcodes,supplierStock,packingSlipTypes,customers,
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
-    loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,movePart,movePartsBulk,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
+    loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,setStockedAt,setFabStock,moveFabStock,allFabricators:fabricators,movePart,movePartsBulk,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
       saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,assemblyLinesFor:(id)=>asmLines.filter(l=>l.assembly_part_id===id),updateListType,
       createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,substitutePart,queueItemLabels,updateLabelQueue,removeLabelQueue}};
@@ -1652,7 +1692,78 @@ function ReceiveResult({ result, parts, suppliers, mfgBarcodes, lastScanned, rec
 // ─── Scan Tab ─────────────────────────────────────────────────────────────────
 // ─── Stock count / adjustment with a reason ──────────────────────────────────
 const STOCK_REASONS=["Cycle count","Damaged","Lost / missing","Found","Used for repair","Correction","Other"];
-function StockCountForm({ part, actions, onDone, onCancel }){
+// Fabricator-stock parts are counted per fabricator, not on a TGO shelf.
+function StockCountForm(props){
+  return props.part?.atFab?<FabStockPanel {...props}/>:<WarehouseCountForm {...props}/>;
+}
+// Counts at each vessel manufacturer, last-counted dates, and moves between them.
+// Where a part ships from: TGO's warehouse, or fabricator stock (kept by the vessel manufacturers).
+// Drop-ship comes from the supplier link's "Ships direct" box, as before.
+function ShipsFromControl({ part, actions }){
+  const fabs=(actions.allFabricators||[]).filter(f=>f.active);
+  const [want,setWant]=useState(null); const [fab,setFab]=useState(""); const [busy,setBusy]=useState(false); const [err,setErr]=useState("");
+  const cur=part.atFab?"fabricator":"warehouse";
+  async function apply(to){
+    setBusy(true); setErr("");
+    try{ await actions.setStockedAt(part.id,to,{fabricatorId:fab||null}); setWant(null); setFab(""); }catch(e){ setErr(e.message||String(e)); }
+    setBusy(false);
+  }
+  return <div style={{border:`1px solid ${C.border}`,borderRadius:7,padding:"8px 12px",fontSize:13,display:"grid",gap:8}}>
+    <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+      <b style={{color:C.navy}}>Ships from:</b>
+      {part.directFrom&&!part.atFab
+        ? <span style={{color:C.amber,fontWeight:700}}>🚚 Direct from {part.directFrom} <span style={{fontWeight:400,color:C.textLight}}>(set by "Ships direct" on its supplier below)</span></span>
+        : <select value={want??cur} disabled={busy} onChange={e=>setWant(e.target.value===cur?null:e.target.value)} style={{...inputStyle,width:"auto",padding:"4px 8px"}}>
+            <option value="warehouse">TGO warehouse</option>
+            <option value="fabricator">Fabricator stock (vessel manufacturers)</option>
+          </select>}
+    </div>
+    {want==="fabricator"&&<div style={{display:"grid",gap:6,background:"#E8F0FA",borderRadius:6,padding:8}}>
+      <div>It will lose its bin{part.location?` (${part.location})`:""}, drop off the no-bin list, and get a count at each fabricator instead. Orders will ship it from a fabricator, never picked here.</div>
+      {(+part.stock||0)>0&&<label style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}>The {part.stock} {part.uom||"EA"} the app shows now are at:
+        <select value={fab} onChange={e=>setFab(e.target.value)} style={{...inputStyle,width:"auto",padding:"4px 8px"}}><option value="">choose…</option>{fabs.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></label>}
+      <div style={{display:"flex",gap:8}}><Btn disabled={busy} style={{padding:"5px 12px",fontSize:12}} onClick={()=>apply("fabricator")}>Make it fabricator stock</Btn><Btn variant="outline" style={{padding:"5px 12px",fontSize:12}} onClick={()=>setWant(null)}>Cancel</Btn></div>
+    </div>}
+    {want==="warehouse"&&<div style={{display:"grid",gap:6,background:C.warnBg,borderRadius:6,padding:8,color:C.warnText}}>
+      <div>The fabricator counts will be cleared and warehouse stock starts at 0, so count it in and give it a bin.</div>
+      <div style={{display:"flex",gap:8}}><Btn disabled={busy} style={{padding:"5px 12px",fontSize:12}} onClick={()=>apply("warehouse")}>Move it back to the warehouse</Btn><Btn variant="outline" style={{padding:"5px 12px",fontSize:12}} onClick={()=>setWant(null)}>Cancel</Btn></div>
+    </div>}
+    {err&&<div style={{color:C.red}}>⚠ {err}</div>}
+  </div>;
+}
+function FabStockPanel({ part, actions, onDone, onCancel }){
+  const fabs=(actions.allFabricators||[]).filter(f=>f.active||(part.fabStock||[]).some(r=>r.fabricator_id===f.id));
+  const rowOf=id=>(part.fabStock||[]).find(r=>r.fabricator_id===id);
+  const [vals,setVals]=useState(()=>Object.fromEntries(fabs.map(f=>[f.id,String(rowOf(f.id)?.qty??0)])));
+  const [mv,setMv]=useState({from:"",to:"",qty:""});
+  const [busy,setBusy]=useState(false); const [msg,setMsg]=useState(null);
+  async function run(fn,ok){ setBusy(true); setMsg(null); try{ await fn(); setMsg({ok:true,text:ok}); }catch(e){ setMsg({ok:false,text:e.message||String(e)}); } setBusy(false); }
+  const total=(part.fabStock||[]).reduce((s,r)=>s+(+r.qty||0),0);
+  return <div style={{display:"grid",gap:12}}>
+    <div style={{fontSize:13,color:C.textMid}}>🏭 Kept at the vessel manufacturers, not on TGO racks. Total <b style={{color:C.navy}}>{total} {part.uom||"EA"}</b>. Counts there are periodic, so each shows when it was last counted.</div>
+    <div style={{display:"grid",gap:6}}>
+      {fabs.map(f=>{ const r=rowOf(f.id); const v=vals[f.id]??"0"; const changed=String(r?.qty??0)!==String(v);
+        return <div key={f.id} style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",border:`1px solid ${C.border}`,borderRadius:6,padding:"6px 10px"}}>
+          <div style={{flex:"1 1 140px"}}><div style={{fontWeight:700,color:C.navy,fontSize:13}}>{f.name}</div>
+            <div style={{fontSize:11,color:C.textLight}}>{r?.counted_at?`Counted ${new Date(r.counted_at).toLocaleDateString()}`:"Never counted"}{r?.updated_by&&String(r.updated_by).startsWith("LP ")?` · last change: ${r.updated_by} shipped`:""}</div></div>
+          <input type="number" min="0" inputMode="numeric" value={v} onChange={e=>setVals(x=>({...x,[f.id]:e.target.value}))} onFocus={e=>e.target.select()} style={{...inputStyle,width:80,textAlign:"center",fontFamily:"monospace",fontWeight:700}}/>
+          <Btn variant={changed?"navy":"outline"} disabled={busy} style={{padding:"6px 12px",fontSize:12}} onClick={()=>run(()=>actions.setFabStock(part.id,f.id,v),`${f.name}: ${v} saved as counted today.`)}>{changed?"Save count":"✓ Confirm count"}</Btn>
+        </div>; })}
+    </div>
+    <div style={{border:`1px dashed ${C.border}`,borderRadius:6,padding:10,display:"grid",gap:8}}>
+      <div style={{fontWeight:700,fontSize:13,color:C.navy}}>⇄ Moved between fabricators</div>
+      <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
+        <select value={mv.from} onChange={e=>setMv(m=>({...m,from:e.target.value}))} style={{...inputStyle,width:"auto"}}><option value="">From…</option>{fabs.map(f=><option key={f.id} value={f.id}>{f.name} ({rowOf(f.id)?.qty||0})</option>)}</select>
+        <select value={mv.to} onChange={e=>setMv(m=>({...m,to:e.target.value}))} style={{...inputStyle,width:"auto"}}><option value="">To…</option>{fabs.filter(f=>f.id!==mv.from).map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select>
+        <input type="number" min="1" placeholder="Qty" value={mv.qty} onChange={e=>setMv(m=>({...m,qty:e.target.value}))} style={{...inputStyle,width:80}}/>
+        <Btn variant="outline" disabled={busy} style={{padding:"6px 12px",fontSize:12}} onClick={()=>run(async()=>{ await actions.moveFabStock(part.id,mv.from,mv.to,mv.qty); setMv({from:"",to:"",qty:""}); },"Move saved.")}>Move</Btn>
+      </div>
+    </div>
+    {msg&&<div style={{fontSize:13,color:msg.ok?C.greenText:C.red}}>{msg.ok?"✅":"⚠"} {msg.text}</div>}
+    {(onCancel||onDone)&&<Btn variant="outline" style={{justifyContent:"center"}} onClick={()=>(onDone||onCancel)()}>Done</Btn>}
+  </div>;
+}
+function WarehouseCountForm({ part, actions, onDone, onCancel }){
   const [counted,setCounted]=useState(String(part.stock??0));
   const [reason,setReason]=useState("Cycle count");
   const [note,setNote]=useState("");
@@ -1722,20 +1833,35 @@ function resolvePartOnLp(parts, mfgBarcodes, items, code){
   const mb=(mfgBarcodes||[]).find(b=>(b.barcode||"").trim().toUpperCase()===c.toUpperCase());
   return mb?mb.part_id:null;
 }
-const isWarehouseLine=it=>it.source!=="direct"&&!it.no_stock;
-// A new LP line for a part: direct-ship parts come from the supplier, not the warehouse, so they're never picked.
-function newLpLine(part,partId,qty,extra={}){
+const isOffsiteLine=it=>it.source==="direct"||it.source==="fabricator";
+const isWarehouseLine=it=>!isOffsiteLine(it)&&!it.no_stock;
+// Where a fabricator-stock part should ship from: the plate's fabricator if it holds some, else whoever holds the most.
+function defaultFab(part,lpFabId){
+  const rows=(part?.fabStock||[]);
+  const own=rows.find(r=>r.fabricator_id===lpFabId&&r.qty>0);
+  if(own) return own;
+  const best=[...rows].sort((a,b)=>b.qty-a.qty)[0];
+  return best&&best.qty>0?best:(lpFabId?{fabricator_id:lpFabId}:best||null);
+}
+// A new LP line for a part. Direct-ship parts come from the supplier and fabricator-stock parts from a
+// vessel manufacturer, so neither is picked from the warehouse.
+function newLpLine(part,partId,qty,extra={},lpFabId=null){
   const base={partId,qty:+qty||1,picked:0,box:"",...extra};
+  if(part?.atFab){ const f=defaultFab(part,lpFabId); return {...base,source:"fabricator",from_fab:f?.fabricator_id||null}; }
   return part?.directFrom?{...base,source:"direct",supplier:part.directFrom,direct_status:"To order"}:{...base,source:"warehouse"};
 }
 // Badge for a direct-ship part wherever parts are listed on orders and LPs.
 function DirectShipNote({ part, style }){
+  if(part?.atFab){
+    const held=(part.fabStock||[]).filter(r=>r.qty>0).map(r=>`${r.name} ${r.qty}`).join(", ");
+    return <span style={{display:"inline-block",fontSize:11,fontWeight:700,color:"#1D4E89",background:"#E8F0FA",border:"1px solid #9DB8DC",borderRadius:4,padding:"1px 6px",...style}}>🏭 Fabricator stock{held?` (${held})`:" (none on hand)"} · not picked from the warehouse</span>;
+  }
   if(!part?.directFrom) return null;
   return <span style={{display:"inline-block",fontSize:11,fontWeight:700,color:"#8A5A00",background:"#FEF3DC",border:"1px solid #F5C66B",borderRadius:4,padding:"1px 6px",...style}}>🚚 Ships direct from {part.directFrom} · not picked from the warehouse</span>;
 }
 function lpPickProgress(items){
   const w=(items||[]).filter(isWarehouseLine);
-  return {picked:w.reduce((s,i)=>s+Math.min(i.picked||0,i.qty),0), qty:w.reduce((s,i)=>s+i.qty,0), direct:(items||[]).filter(i=>i.source==="direct"&&!i.checked).length};
+  return {picked:w.reduce((s,i)=>s+Math.min(i.picked||0,i.qty),0), qty:w.reduce((s,i)=>s+i.qty,0), direct:(items||[]).filter(i=>isOffsiteLine(i)&&!i.checked).length};
 }
 // Can each warehouse line be filled in time?
 // parts.stock already drops as parts are picked, so only the UNPICKED remainder of a line needs stock.
@@ -2059,7 +2185,7 @@ function PickScreen({ lpId, lps, supply, parts, mfgBarcodes, actions, onClose })
             })}
 
             {otherRows.length>0&&<div style={{fontSize:12,color:C.textMid,background:C.white,border:`1px dashed ${C.border}`,borderRadius:8,padding:"10px 12px"}}>
-              <b>Not picked from the warehouse ({otherRows.length}):</b> {otherRows.map(r=>`${r.it.partId}${r.it.source==="direct"?" (ships direct)":" (no stock line)"}`).join(", ")}
+              <b>Not picked from the warehouse ({otherRows.length}):</b> {otherRows.map(r=>`${r.it.partId}${r.it.source==="direct"?" (ships direct)":r.it.source==="fabricator"?" (fabricator stock)":" (no stock line)"}`).join(", ")}
             </div>}
           </>}
       </div>
@@ -2272,7 +2398,7 @@ const RACK_NAMES={R1:"Rack 1 · Common",R2:"Rack 2 · Ton / Double Ton",R3:"Rack
 const isMovePending=p=>!!p?.move_pending_at;
 const locText=p=>p?.location||(isMovePending(p)?"📦 Staging":"—");
 function openPicksFor(partId,lps){
-  return (lps||[]).filter(l=>lpIsPrep(l.status)&&(l.items||[]).some(i=>i.partId===partId&&i.source!=="direct"&&(i.picked||0)<i.qty));
+  return (lps||[]).filter(l=>lpIsPrep(l.status)&&(l.items||[]).some(i=>i.partId===partId&&!isOffsiteLine(i)&&(i.picked||0)<i.qty));
 }
 function MovePendingNote({ p }){
   if(!isMovePending(p)) return null;
@@ -2412,7 +2538,7 @@ function MovePartModal({ part, parts, lps, actions, onClose, onOpenLabels }){
 
 // Staging: parts pulled from their bin and set aside until they get a new home.
 // Shown at the top of Parts Catalog, with the active parts that have no bin at all.
-const needsHome=p=>isActive(p)&&!isMovePending(p)&&!String(p.location||"").trim();
+const needsHome=p=>isActive(p)&&!p.atFab&&!p.directFrom&&!isMovePending(p)&&!String(p.location||"").trim();   // fabricator-stock and drop-ship parts never get a bin
 const ago=t=>{ const d=Math.floor((Date.now()-new Date(t))/86400000); return d<=0?"today":d===1?"1 day":`${d} days`; };
 
 function BulkResult({ res }){
@@ -2589,7 +2715,11 @@ function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, reple
   const [showInactive,setShowInactive]=useState(false);
   const inactiveCount=parts.filter(p=>!isActive(p)).length;
   const cats=["All",...Array.from(new Set(parts.map(p=>p.category)))];
-  const filtered=parts.filter(p=>(showInactive||isActive(p))&&(filter==="All"||p.category===filter)&&partMatchesSearch(p,search));
+  const [shipsFrom,setShipsFrom]=useState("all");   // all | warehouse | fabricator | fab:<id> | direct
+  const fromOk=p=>shipsFrom==="all"?true:shipsFrom==="warehouse"?!p.atFab&&!p.directFrom:shipsFrom==="fabricator"?p.atFab:shipsFrom==="direct"?!!p.directFrom
+    :shipsFrom.startsWith("fab:")?(p.fabStock||[]).some(r=>r.fabricator_id===shipsFrom.slice(4)&&r.qty>0):true;
+  const filtered=parts.filter(p=>(showInactive||isActive(p))&&(filter==="All"||p.category===filter)&&fromOk(p)&&partMatchesSearch(p,search));
+  const fabList=(actions.allFabricators||[]).filter(f=>f.active);
   async function addPart(){if(!form.description||!form.newPartNo.trim())return;setSaving(true);try{await actions.addPart(form);setForm({newPartNo:"",legacyPartNo:"",description:"",category:"Containment",uom:"EA",location:"",minStock:"",stock:""});setShowAdd(false);}catch(e){alert(e.message);}setSaving(false);}
   const sc=p=>stockStatus(p,replenByPart?.get(p.id)).color;
   const sl=p=>stockStatus(p,replenByPart?.get(p.id)).label;
@@ -2598,6 +2728,11 @@ function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, reple
     <div style={{display:"flex",gap:10,marginBottom:18,flexWrap:"wrap",alignItems:"center"}}>
       <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search part no., old no. or description…" style={{...inputStyle,flex:1,minWidth:180}}/>
       <select value={filter} onChange={e=>setFilter(e.target.value)} style={inputStyle}>{cats.map(c=><option key={c}>{c}</option>)}</select>
+      <select value={shipsFrom} onChange={e=>setShipsFrom(e.target.value)} style={inputStyle} title="Where parts ship from">
+        <option value="all">Ships from: anywhere</option><option value="warehouse">TGO warehouse</option><option value="fabricator">🏭 Fabricator stock (all)</option>
+        {fabList.map(f=><option key={f.id} value={`fab:${f.id}`}>🏭 Held at {f.name}</option>)}
+        <option value="direct">🚚 Drop-ship from supplier</option>
+      </select>
       {inactiveCount>0&&<label style={{fontSize:12,color:C.textMid,display:"flex",alignItems:"center",gap:5,cursor:"pointer"}}><input type="checkbox" checked={showInactive} onChange={e=>setShowInactive(e.target.checked)}/>Show inactive ({inactiveCount})</label>}
       <Btn variant="outline" onClick={()=>setShowImport(true)}>📂 Import CSV</Btn>
       <Btn onClick={()=>setShowAdd(true)}>+ Add Part</Btn>
@@ -2620,7 +2755,9 @@ function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, reple
             <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:4}}><span style={{fontFamily:"monospace",fontSize:12,fontWeight:700,color:C.amber}}>{p.id}</span><InactiveTag p={p}/><LegacyNote p={p}/></div>
             <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
               <Badge color="navy">{p.category}</Badge>
-              <span style={{fontSize:12,color:isMovePending(p)?C.warnText:C.textLight,fontWeight:isMovePending(p)?700:400}}>📍 {locText(p)}</span>
+              {p.atFab?<span style={{fontSize:12,color:"#1D4E89",fontWeight:700}}>🏭 {(p.fabStock||[]).filter(r=>r.qty>0).map(r=>`${r.name} ${r.qty}`).join(" · ")||"Fabricator stock, none on hand"}</span>
+                :p.directFrom?<span style={{fontSize:12,color:C.amber,fontWeight:700}}>🚚 Direct from {p.directFrom}</span>
+                :<span style={{fontSize:12,color:isMovePending(p)?C.warnText:C.textLight,fontWeight:isMovePending(p)?700:400}}>📍 {locText(p)}</span>}
               <span style={{fontSize:12,color:C.textLight}}>{p.suppliers?.length||0} supplier{p.suppliers?.length!==1?"s":""}</span>
             </div>
           </div>
@@ -2772,10 +2909,11 @@ function PartDetailModal({ part, suppliers, parts, mfgBarcodes, supplierStock, a
         }}>{isActive(live)?"Mark inactive":"Make active"}</Btn>
       </div>
       <MovePendingNote p={live}/>
+      <ShipsFromControl part={live} actions={actions}/>
       {moving&&<MovePartModal part={live} parts={parts} lps={lps} actions={actions} onClose={()=>setMoving(false)} onOpenLabels={()=>{ onClose(); onOpenLabels&&onOpenLabels(); }}/>}
       <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:12}}>
         {[["Description",live.description],["Category",<Badge color="navy">{live.category}</Badge>],
-          ["Location",<span style={{display:"inline-flex",alignItems:"center",gap:8,flexWrap:"wrap"}}><span style={{fontFamily:"monospace",fontSize:14,color:isMovePending(live)?C.warnText:C.navy}}>{locText(live)}</span>
+          ["Location",live.atFab?<span style={{color:"#1D4E89"}}>🏭 At the fabricators</span>:live.directFrom?<span style={{color:C.amber}}>🚚 Direct from {live.directFrom}</span>:<span style={{display:"inline-flex",alignItems:"center",gap:8,flexWrap:"wrap"}}><span style={{fontFamily:"monospace",fontSize:14,color:isMovePending(live)?C.warnText:C.navy}}>{locText(live)}</span>
             {isActive(live)&&<Btn variant="outline" onClick={()=>setMoving(true)} style={{padding:"4px 10px",fontSize:11}}>📍 {isMovePending(live)?"Place":"Move"}</Btn>}</span>],["UOM",live.uom]]
           .map(([l,v])=><div key={l}><div style={{fontSize:11,color:C.textLight,textTransform:"uppercase",letterSpacing:.6,marginBottom:4}}>{l}</div><div style={{fontSize:14,fontWeight:600,color:C.textDark}}>{v}</div></div>)}
       </div>
@@ -2783,8 +2921,8 @@ function PartDetailModal({ part, suppliers, parts, mfgBarcodes, supplierStock, a
         <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:10}}>
           <SectionTitle>Inventory</SectionTitle>
           <div style={{display:"flex",gap:6}}>
-            <Btn style={{padding:"5px 12px",fontSize:12}} onClick={()=>{setEditStock(false);setCounting(true);}}>🔢 Count</Btn>
-            {live.suppliers?.length>0&&<Btn variant="outline" style={{padding:"5px 12px",fontSize:12}} onClick={()=>{setCounting(false);openAdjust();}}>By supplier</Btn>}
+            <Btn style={{padding:"5px 12px",fontSize:12}} onClick={()=>{setEditStock(false);setCounting(true);}}>{live.atFab?"🏭 Fabricator counts":"🔢 Count"}</Btn>
+            {live.suppliers?.length>0&&!live.atFab&&<Btn variant="outline" style={{padding:"5px 12px",fontSize:12}} onClick={()=>{setCounting(false);openAdjust();}}>By supplier</Btn>}
           </div>
         </div>
         {counting&&<div style={{background:C.white,border:`1.5px solid ${C.amber}`,borderRadius:7,padding:12,marginBottom:12}}>
@@ -3548,7 +3686,7 @@ const lpAtFabricator=s=>s==="Sent to Fabricator"||s==="Received"||s==="Received 
 // Letter-size, table layout: grouped by packing list type (Main / Loose / Spare…), then by box,
 // lines in bin order. Direct-ship items listed separately. Photos and line barcodes can be
 // switched off in the print window before printing.
-async function printLicensePlate({ lp, items, parts, customer, packingSlipTypes=[], fabricator }){
+async function printLicensePlate({ lp, items, parts, customer, packingSlipTypes=[], fabricator, fabricators=[] }){
   const w=window.open("","_blank");           // open first, inside the click, so pop-up blockers allow it
   if(!w){ alert("Allow pop-ups to print the license plate."); return; }
   w.document.write("<p style='font:14px Arial;padding:24px'>Preparing license plate…</p>");
@@ -3557,7 +3695,8 @@ async function printLicensePlate({ lp, items, parts, customer, packingSlipTypes=
   let JsBarcode=null;
   try{ JsBarcode=(await import("jsbarcode")).default; }catch(_){ }
   const partOf=id=>parts.find(p=>p.id===id);
-  const isDirect=it=>it.source==="direct";
+  const isDirect=isOffsiteLine;   // drop-ship and fabricator-stock lines aren't in this container
+  const fabNm=id=>(fabricators||[]).find(f=>f.id===id)?.name||id||"fabricator (not chosen)";
   const listOf=it=>it.list||lp.packing_slip_type||"Items";
   const typeOrder=packingSlipTypes.map(t=>t.name);
   const rank=n=>{ const i=typeOrder.indexOf(n); return i<0?999:i; };
@@ -3609,13 +3748,13 @@ async function printLicensePlate({ lp, items, parts, customer, packingSlipTypes=
   }).join("");
 
   const directSec=direct.length?`<table class="lines direct">
-      <thead><tr class="grp"><th colspan="5"><span class="type">Ships direct from supplier</span><span class="gmeta">Not in this container · ${direct.length} line${direct.length!==1?"s":""}</span><span class="gid">${esc(lp.id)}</span></th></tr>
+      <thead><tr class="grp"><th colspan="5"><span class="type">Ships from supplier or fabricator stock</span><span class="gmeta">Not in this container · ${direct.length} line${direct.length!==1?"s":""}</span><span class="gid">${esc(lp.id)}</span></th></tr>
       <tr class="cols"><th class="ck">✓</th><th class="qty">Qty</th><th class="pn">Part #</th><th class="desc">Description</th><th>Supplier / PO</th></tr></thead>
-      <tbody>${direct.map(it=>{const p=partOf(it.partId);return `<tr><td class="ck"><span class="box"></span></td><td class="qty">${esc(it.qty)}<div class="uom">${esc(p?.uom||"EA")}</div></td><td class="pn"><b>${esc(it.partId)}</b></td><td class="desc">${esc(p?.description||it.description||"—")}</td><td>${esc(it.supplier||"—")}${it.supplier_po?`<div class="old">PO ${esc(it.supplier_po)}</div>`:""}</td></tr>`;}).join("")}</tbody></table>`:"";
+      <tbody>${direct.map(it=>{const p=partOf(it.partId);return `<tr><td class="ck"><span class="box"></span></td><td class="qty">${esc(it.qty)}<div class="uom">${esc(p?.uom||"EA")}</div></td><td class="pn"><b>${esc(it.partId)}</b></td><td class="desc">${esc(p?.description||it.description||"—")}</td><td>${it.source==="fabricator"?`${esc(fabNm(it.from_fab))} stock`:esc(it.supplier||"—")}${it.supplier_po?`<div class="old">PO ${esc(it.supplier_po)}</div>`:""}</td></tr>`;}).join("")}</tbody></table>`:"";
 
   const summary=lists.map(name=>{const r=warehouse.filter(x=>listOf(x.it)===name).map(x=>x.it); const nb=new Set(r.map(it=>it.box).filter(b=>b&&b!==name)).size;
     return `<tr><td><b>${esc(name)}</b></td><td>${r.length}</td><td>${sumQty(r)}</td><td>${nb||"—"}</td></tr>`;}).join("")
-    +(direct.length?`<tr class="dim"><td>Ships direct (not in container)</td><td>${direct.length}</td><td>${sumQty(direct)}</td><td>—</td></tr>`:"");
+    +(direct.length?`<tr class="dim"><td>Ships direct / fabricator stock (not in container)</td><td>${direct.length}</td><td>${sumQty(direct)}</td><td>—</td></tr>`:"");
   const addr=customer?[customer.address_line1,customer.address_line2,[customer.city,customer.state].filter(Boolean).join(", ")+(customer.zip?" "+customer.zip:"")].filter(x=>x&&x.trim()).map(esc).join("<br>"):"";
   const created=String(lp.createdAt||lp.created_at||"").slice(0,10);
   const kv=(k,v)=>v?`<div class="kv"><span>${k}</span><b>${esc(v)}</b></div>`:"";
@@ -3791,7 +3930,7 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
   const [scanQty,setScanQty]=useState(1);
   const [pickMsg,setPickMsg]=useState(null);   // {ok:boolean, text:string}
   const pickedOf=it=>it.picked||0;
-  const isDirect=it=>it.source==="direct";
+  const isDirect=isOffsiteLine;   // drop-ship or fabricator stock: never picked here
   const shortLines=items.filter(it=>!isDirect(it)&&pickedOf(it)<it.qty);
   const stockAvail=canPick?lpAvailability({...lp,items},lps,parts,supply):null;
   const directOpen=items.filter(it=>isDirect(it)&&!it.checked);
@@ -3883,7 +4022,7 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
   function addItem(){
     const cur=itemsRef.current;
     if(!addPartId||cur.find(i=>i.partId===addPartId))return;
-    queueItemsSave([...cur,newLpLine(parts.find(x=>x.id===addPartId),addPartId,addQty)]);
+    queueItemsSave([...cur,newLpLine(parts.find(x=>x.id===addPartId),addPartId,addQty,{},fabricatorId||lp.fabricator_id)]);
     setAddPartId(""); setAddQty(1);
   }
   function removeItem(idx){
@@ -3916,7 +4055,7 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
               <Btn variant="navy" style={{justifyContent:"center",minHeight:44}} onClick={syncFromOrder}>🔄 Update from order</Btn>
             </div>
           : <div style={{fontSize:11,color:C.greenText}}>✓ Lines match order {lp.order_id}</div>)}
-        <Btn variant="outline" style={{padding:"6px 14px",fontSize:12}} onClick={()=>printLicensePlate({lp:{...lp,type,status,destination,quote_number:quoteNumber,po_number:poNumber,packing_slip_type:packingSlipType},items,parts,customer,packingSlipTypes,fabricator:(fabricators||[]).find(f=>f.id===(fabricatorId||lp.fabricator_id))})}>🖨️ Print License Plate</Btn>
+        <Btn variant="outline" style={{padding:"6px 14px",fontSize:12}} onClick={()=>printLicensePlate({lp:{...lp,type,status,destination,quote_number:quoteNumber,po_number:poNumber,packing_slip_type:packingSlipType},items,parts,customer,packingSlipTypes,fabricators,fabricator:(fabricators||[]).find(f=>f.id===(fabricatorId||lp.fabricator_id))})}>🖨️ Print License Plate</Btn>
         <Btn variant="outline" style={{padding:"6px 14px",fontSize:12}} onClick={()=>setLblOpen(o=>!o)}>🏷️ Box Labels {lblOpen?"▲":"▼"}</Btn>
         {lblOpen&&(()=>{
           const lpNow={...lp,type,status,destination,quote_number:quoteNumber,po_number:poNumber,packing_slip_type:packingSlipType};
@@ -4054,11 +4193,13 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
       <div>
         <SectionTitle>Shipment Contents ({items.length} items · {items.reduce((a,b)=>a+b.qty,0)} total qty)</SectionTitle>
         {hasChecklist&&<div style={{background:"#EBF2FA",border:"1px solid #9DC3E6",borderRadius:7,padding:"8px 12px",marginBottom:8,fontSize:12}}>
-          <div style={{fontWeight:700,color:C.navy}}>Checklist · {checkedCount} of {items.length} checked{directOpen.length>0?` · ${directOpen.length} direct-ship item${directOpen.length>1?"s":""} outstanding`:""}</div>
+          <div style={{fontWeight:700,color:C.navy}}>Checklist · {checkedCount} of {items.length} checked{directOpen.length>0?` · ${directOpen.length} direct-ship / fabricator-stock item${directOpen.length>1?"s":""} outstanding`:""}</div>
           <div style={{marginTop:6,display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
             <span style={{color:C.textMid}}>Fabricator who sees this LP:</span>
             <select value={fabricatorId} disabled={lp.status==="Cancelled"} onChange={async e=>{
                 const v=e.target.value; setFabricatorId(v);
+                // Fabricator-stock lines with no source yet ship from the newly assigned fabricator.
+                if(v&&itemsRef.current.some(it=>it.source==="fabricator"&&!it.from_fab)) queueItemsSave(itemsRef.current.map(it=>it.source==="fabricator"&&!it.from_fab?{...it,from_fab:v}:it));
                 try{ await actions.updateLP(lp.id,{fabricator_id:v||null},{fabricator:v||null}); }catch(x){ setFabricatorId(fabricatorId); setPickMsg({ok:false,text:"Could not assign: "+(x.message||x)}); }
               }} style={{...inputStyle,padding:"3px 8px",fontSize:12}}>
               <option value="">— not assigned (staff only) —</option>
@@ -4087,7 +4228,15 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
                 {it.substituted_from&&<div style={{fontSize:11,color:C.amber,fontWeight:700,marginTop:2}}>⇄ Replaces {it.substituted_from}</div>}
                 {p&&!isActive(p)&&isPending&&<div style={{fontSize:11,color:C.red,fontWeight:700,marginTop:2}}>⚠ Inactive part. Use ⇄ to substitute its replacement.</div>}
                 {(it.list||it.box)&&<div style={{fontSize:11,color:C.textMid,marginTop:2}}>📋 {it.list}{it.box&&it.box!==it.list?` · ${it.box}`:""}</div>}
-                {isDirect(it)&&<div style={{marginTop:4,fontSize:12,color:C.amber,fontWeight:700}}>🚚 Ships direct from {it.supplier||"supplier"}{it.supplier_po?` · PO ${it.supplier_po}`:""}{it.direct_status?` · ${it.direct_status}`:""} <span style={{fontWeight:400,color:C.textLight}}>(not from TGO stock)</span></div>}
+                {it.source==="fabricator"&&<div style={{marginTop:4,fontSize:12,color:"#1D4E89",fontWeight:700,display:"flex",alignItems:"center",gap:6,flexWrap:"wrap"}}>🏭 Ships from fabricator stock at
+                  {isPending||lpAtFabricator(status)
+                    ? <select value={it.from_fab||""} onChange={e=>{ const v=e.target.value||null; queueItemsSave(itemsRef.current.map((x,k)=>k===i?{...x,from_fab:v}:x)); }} style={{...inputStyle,padding:"2px 6px",fontSize:12,width:"auto"}}>
+                        <option value="">— choose —</option>
+                        {(fabricators||[]).filter(f=>f.active||f.id===it.from_fab).map(f=>{ const h=(p?.fabStock||[]).find(r=>r.fabricator_id===f.id)?.qty||0; return <option key={f.id} value={f.id}>{f.name} ({h} on hand)</option>; })}
+                      </select>
+                    : <span>{(fabricators||[]).find(f=>f.id===it.from_fab)?.name||"—"}</span>}
+                  <span style={{fontWeight:400,color:C.textLight}}>(comes off their count when this plate ships)</span></div>}
+                {it.source==="direct"&&<div style={{marginTop:4,fontSize:12,color:C.amber,fontWeight:700}}>🚚 Ships direct from {it.supplier||"supplier"}{it.supplier_po?` · PO ${it.supplier_po}`:""}{it.direct_status?` · ${it.direct_status}`:""} <span style={{fontWeight:400,color:C.textLight}}>(not from TGO stock)</span></div>}
                 {hasChecklist&&<div style={{marginTop:6}}><button onClick={()=>toggleCheck(i)} style={{border:`1.5px solid ${it.checked?"#6FBF8E":C.border}`,background:it.checked?"#F1FAF4":C.white,color:it.checked?C.greenText:C.textMid,borderRadius:5,padding:"3px 10px",fontSize:12,fontWeight:700,cursor:"pointer"}}>{it.checked?"✓ Checked":"☐ Check off"}</button>{it.checked&&it.checked_by&&<span style={{fontSize:11,color:C.textLight,marginLeft:8}}>{it.checked_by}{it.checked_at?` · ${new Date(it.checked_at).toLocaleDateString()}`:""}</span>}</div>}
                 {it.issue&&<div style={{marginTop:6,border:`1px solid ${it.issue.resolved_at?"#6FBF8E":C.redBorder}`,background:it.issue.resolved_at?"#F1FAF4":C.redLight,borderRadius:5,padding:"6px 10px",fontSize:12,color:it.issue.resolved_at?C.greenText:C.red}}>
                   <b>⚠ {issueLabel(it.issue.type)}</b>{it.issue.note?` — ${it.issue.note}`:""} <span style={{color:C.textLight}}>({it.issue.by}{it.issue.at?`, ${new Date(it.issue.at).toLocaleString()}`:""})</span>
@@ -4716,8 +4865,8 @@ function MaintenanceLines({ order, lines, parts, maintKits, kitLines, actions })
               ? <span style={{fontWeight:800,color:C.navy,fontSize:13}}>{k?.name||ml.kit_id} <span style={{fontWeight:500,color:C.textLight,fontSize:11}}>({kitSize} part line(s))</span></span>
               : <span><span style={{fontFamily:"monospace",fontSize:12,color:C.amber,fontWeight:700}}>{ml.part_id}</span> <span style={{fontSize:12,color:C.textMid}}>{p?.description}</span></span>}
             {ml.line_type==="part"&&<DirectShipNote part={p}/>}
-            {ml.line_type==="kit"&&(()=>{ const d=kitLines.filter(l=>l.kit_id===ml.kit_id).map(l=>parts.find(x=>x.id===l.part_id)).filter(x=>x?.directFrom);
-              return d.length?<span style={{fontSize:11,fontWeight:700,color:"#8A5A00"}}>🚚 {d.map(x=>x.id).join(", ")} ship{d.length===1?"s":""} direct · not picked</span>:null; })()}
+            {ml.line_type==="kit"&&(()=>{ const d=kitLines.filter(l=>l.kit_id===ml.kit_id).map(l=>parts.find(x=>x.id===l.part_id)).filter(x=>x?.directFrom||x?.atFab);
+              return d.length?<span style={{fontSize:11,fontWeight:700,color:"#8A5A00"}}>🚚 {d.map(x=>x.id).join(", ")} ship{d.length===1?"s":""} from a supplier or fabricator · not picked</span>:null; })()}
           </div>
           <button disabled={busy} onClick={()=>{if(window.confirm("Remove this line?"))run(()=>actions.deleteMaintLine(ml));}} style={{width:26,height:26,borderRadius:4,border:`1px solid ${C.redBorder}`,background:C.white,cursor:"pointer",color:C.red,fontSize:12}}>✕</button>
         </div>
@@ -4893,7 +5042,7 @@ function SubstitutePartModal({ order=null, lp=null, fromChoices, defaultFrom="",
   const hits=scope.filter(l=>l.status!=="Cancelled").map(l=>({l,lines:(l.items||[]).filter(i=>i.partId===from)})).filter(x=>x.lines.length>0);
   const changeLps=hits.filter(x=>lpIsPrep(x.l.status));
   const skipLps=hits.filter(x=>!lpIsPrep(x.l.status));
-  const pickedOld=changeLps.reduce((s,x)=>s+x.lines.reduce((t,i)=>t+(i.source!=="direct"&&!i.no_stock?(+i.picked||0):0),0),0);
+  const pickedOld=changeLps.reduce((s,x)=>s+x.lines.reduce((t,i)=>t+(isWarehouseLine(i)?(+i.picked||0):0),0),0);
   const [pickNow,setPickNow]=useState(true);
   const stockShort=toPart&&pickedOld>0&&(toPart.stock||0)<pickedOld;
   const toChoices=parts.filter(p=>isActive(p)&&p.id!==from);
@@ -5244,6 +5393,7 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
             const warn=[...l.flags];
             if(p&&!isActive(p)) warn.push(`${p.id} is marked ${p.part_status||"Inactive"}. It can still be picked if it's on the shelf.`);
             if(p&&p.directFrom) warn.push(`Ships direct from ${p.directFrom}; it won't be picked here.`);
+            if(p&&p.atFab) warn.push(`Fabricator stock; it ships from the fabricator, not picked here.`);
             else if(p&&+l.qty>0&&(p.stock||0)<+l.qty) warn.push(`Short: ${p.stock||0} in stock, need ${l.qty}.`);
             return <div key={l.id} style={{display:"grid",gridTemplateColumns:isPhone?"24px minmax(0,1fr) 60px":"24px minmax(0,1.2fr) 60px minmax(0,1.5fr) 110px",gap:8,alignItems:"start",padding:"6px 4px",borderTop:`1px solid ${C.border}`,background:!l.include?"#f4f4f4":warn.length?"#FFF8E6":"transparent",opacity:l.include?1:.6}}>
               <input type="checkbox" checked={l.include} onChange={e=>updLine(i,{include:e.target.checked})} style={{marginTop:4}}/>
@@ -6525,6 +6675,7 @@ function FabricatorApp({ user, onSignOut }) {
                 <span style={{display:"block",fontWeight:700,fontSize:16}}>{it.qty} × {it.description||it.partId}</span>
                 <span style={{display:"block",fontSize:12,color:"#667",fontFamily:"monospace"}}>{it.partId}{it.box&&it.box!==it.list?` · ${it.box}`:""}</span>
                 {it.source==="direct"&&<span style={{display:"block",fontSize:13,color:"#a35d00",marginTop:2}}>🚚 Comes direct from {it.supplier||"the supplier"}{it.supplier_po?` (PO ${it.supplier_po})`:""}. Check it when it arrives.</span>}
+                {it.source==="fabricator"&&<span style={{display:"block",fontSize:13,color:"#1D4E89",marginTop:2}}>🏭 From fabricator stock{it.from_fab&&it.from_fab===user?.app_metadata?.fabricator_id?" (your stock)":" (another fabricator's stock)"}. Check it when it's with the vessel.</span>}
                 {it.checked&&it.checked_by&&<span style={{display:"block",fontSize:12,color:"#2e7d4f",marginTop:2}}>Checked by {it.checked_by}</span>}
               </span>
             </button>
