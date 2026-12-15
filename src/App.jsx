@@ -1,7 +1,7 @@
 // ChlorTainer Inventory System v2.1
 import { useState, useEffect, useRef, useMemo, useId, Component } from "react";
 import { forecast, FIRM_STATUSES } from "./replenishment.js";
-import BinLabelsTab, { LP_LABEL_SIZES, lpBoxes, printLpLabels, partsNeedingNewLabels, newLabelCutoff, printBinLabelsBatch, binLabelStockName } from "./BinLabels.jsx";
+import BinLabelsTab, { LP_LABEL_SIZES, lpBoxes, printLpLabels, partsNeedingNewLabels, printBinLabelsBatch, binLabelStockName } from "./BinLabels.jsx";
 import { parseSlip, guessListType, matchPart, matchPartScheme, similarity } from "./slipParser.js";
 import { exportInventoryWorkbook } from "./inventoryExport.js";
 
@@ -320,6 +320,7 @@ function useData() {
   const [purchaseOrders,setPurchaseOrders]=useState([]);
   const [poLines,setPoLines]=useState([]);
   const [labelQueue,setLabelQueue]=useState([]);   // item labels waiting to print (shared across devices)
+  const [labelPrintedAt,setLabelPrintedAt]=useState({});   // part id → last bin label print (from audit_log, shared)
   const [loading,setLoading]=useState(true);
   const [error,setError]=useState(null);
 
@@ -377,6 +378,8 @@ function useData() {
     setPurchaseOrders(pos||[]);
     setPoLines(pols||[]);
     { const {data:lq}=await sb.from("label_queue").select("*").order("created_at"); setLabelQueue(lq||[]); }
+    { const {data:lp}=await sb.from("audit_log").select("created_at,details").eq("action","bin_labels_printed").order("created_at");
+      const m={}; (lp||[]).forEach(r=>(r.details?.parts||[]).forEach(id=>{ m[id]=r.created_at; })); setLabelPrintedAt(m); }
     { const {data:ac}=await sb.from("assembly_components").select("*").order("created_at"); setAsmLines(ac||[]); }
   };
 
@@ -1262,6 +1265,13 @@ function useData() {
   }
 
   // ── Item label print queue: received stock waits here until its labels are printed ──
+  // Bin labels sent to the printer: recorded for every device (Staging "new bin labels", Bin Labels tab).
+  async function recordBinLabelPrint(ids){
+    const list=[...new Set(ids||[])]; if(!list.length) return;
+    const at=new Date().toISOString();
+    setLabelPrintedAt(m=>{ const n={...m}; list.forEach(id=>{ n[id]=at; }); return n; });
+    await logAudit("bin_labels_printed","labels",list.length===1?list[0]:`${list.length} parts`,{parts:list});
+  }
   async function reloadLabelQueue(){ const {data}=await _sb.from("label_queue").select("*").order("created_at"); setLabelQueue(data||[]); }
   async function queueItemLabels(partId,qty,source="manual",ref=null){
     qty=Math.round(+qty);
@@ -1281,9 +1291,9 @@ function useData() {
     await reloadLabelQueue();
   }
 
-  return {fabricators,parts,suppliers,lps,labelQueue,mfgBarcodes,supplierStock,packingSlipTypes,customers,
+  return {fabricators,parts,suppliers,lps,labelQueue,labelPrintedAt,mfgBarcodes,supplierStock,packingSlipTypes,customers,
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
-    loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,setShipsDirect,setStockedAt,setFabStock,moveFabStock,allFabricators:fabricators,movePart,movePartsBulk,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
+    loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,setShipsDirect,setStockedAt,setFabStock,moveFabStock,allFabricators:fabricators,movePart,movePartsBulk,recordBinLabelPrint,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
       saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,assemblyLinesFor:(id)=>asmLines.filter(l=>l.assembly_part_id===id),updateListType,
       createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,substitutePart,queueItemLabels,updateLabelQueue,removeLabelQueue}};
@@ -2665,7 +2675,7 @@ function BulkPlaceModal({ list, parts, actions, onClose }){
     {res?<div style={{display:"grid",gap:14}}><BulkResult res={res}/>
       {res.ok.length>0&&<div style={{fontSize:12,color:C.textLight}}>Prints on {binLabelStockName()} (change it on the Bin Labels tab).</div>}
       <div style={{display:"flex",gap:8,justifyContent:"flex-end",flexWrap:"wrap"}}>
-        {res.ok.length>0&&<Btn variant="outline" onClick={()=>printBinLabelsBatch(parts.filter(p=>res.ok.includes(p.id)))}>🖨️ Print {res.ok.length} bin label{res.ok.length===1?"":"s"}</Btn>}
+        {res.ok.length>0&&<Btn variant="outline" onClick={()=>printBinLabelsBatch(parts.filter(p=>res.ok.includes(p.id)),actions)}>🖨️ Print {res.ok.length} bin label{res.ok.length===1?"":"s"}</Btn>}
         <Btn variant="navy" onClick={onClose}>Done</Btn>
       </div></div>
     :<div style={{display:"grid",gap:14}}>
@@ -2682,7 +2692,7 @@ function BulkPlaceModal({ list, parts, actions, onClose }){
   </Modal>;
 }
 
-function StagingPanel({ parts, lps, actions, onOpen }){
+function StagingPanel({ parts, lps, actions, labelPrintedAt, onOpen }){
   const staged=parts.filter(p=>isMovePending(p)&&isActive(p)).sort((a,b)=>String(a.move_pending_at).localeCompare(String(b.move_pending_at)));
   const homeless=parts.filter(needsHome).sort((a,b)=>a.id.localeCompare(b.id));
   const [sel,setSel]=useState({});
@@ -2699,9 +2709,8 @@ function StagingPanel({ parts, lps, actions, onOpen }){
     <Btn variant="navy" onClick={()=>onOpen(p)} style={{padding:"6px 12px",fontSize:12,flexShrink:0}}>📍 Place</Btn>
   </div>;
   const old=p=>Date.now()-new Date(p.move_pending_at)>7*86400000;
-  const cut=newLabelCutoff();
-  const newLabels=partsNeedingNewLabels(parts,cut.at);
-  const printNew=()=>{ if(window.confirm(`Print ${newLabels.length} bin label${newLabels.length===1?"":"s"} in rack order on ${binLabelStockName()}?\n\n${newLabels.map(p=>`${p.location}  ${p.id}`).join("\n")}`)) printBinLabelsBatch(newLabels); };
+  const newLabels=partsNeedingNewLabels(parts,labelPrintedAt);
+  const printNew=()=>{ if(window.confirm(`Print ${newLabels.length} bin label${newLabels.length===1?"":"s"} in rack order on ${binLabelStockName()}?\n\n${newLabels.map(p=>`${p.location}  ${p.id}`).join("\n")}`)) printBinLabelsBatch(newLabels,actions); };
   return <div style={{background:staged.length?C.warnBg:C.offWhite,border:`1.5px solid ${staged.length?C.warnBdr:C.border}`,borderRadius:8,padding:14,marginBottom:16}}>
     <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:staged.length||showHomeless?10:0}}>
       <div style={{flex:1,minWidth:200,fontSize:13,fontWeight:800,color:staged.length?C.warnText:C.navy}}>
@@ -2711,7 +2720,7 @@ function StagingPanel({ parts, lps, actions, onOpen }){
         </button>}
       </div>
       {chosen.length>0&&<Btn variant="navy" onClick={()=>setPlacing(chosen)} style={{padding:"6px 12px",fontSize:12}}>📍 Place {chosen.length} selected…</Btn>}
-      {newLabels.length>0&&<Btn variant="outline" onClick={printNew} style={{padding:"6px 12px",fontSize:12}} title={`Parts placed or changed ${cut.text}`}>🖨️ Print {newLabels.length} new bin label{newLabels.length===1?"":"s"}</Btn>}
+      {newLabels.length>0&&<Btn variant="outline" onClick={printNew} style={{padding:"6px 12px",fontSize:12}} title="Parts in a bin whose label changed since it was last printed (on any computer)">🖨️ Print {newLabels.length} new bin label{newLabels.length===1?"":"s"}</Btn>}
       <Btn variant="outline" onClick={()=>setStaging(true)} style={{padding:"6px 12px",fontSize:12}}>📦 Send a bin / shelf / rack to staging</Btn>
     </div>
     {staged.length>0&&<div style={{display:"grid",gap:6}}>
@@ -2726,7 +2735,7 @@ function StagingPanel({ parts, lps, actions, onOpen }){
   </div>;
 }
 
-function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, replenByPart, lps, onOpenLabels, partFocus, onPartFocusDone }) {
+function PartsTab({ labelPrintedAt, parts, suppliers, mfgBarcodes, supplierStock, actions, replenByPart, lps, onOpenLabels, partFocus, onPartFocusDone }) {
   const [movePartOf,setMovePartOf]=useState(null);
   const [search,setSearch]=useState("");
   const [filter,setFilter]=useState("All");
@@ -2769,7 +2778,7 @@ function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, reple
       <Btn variant="outline" onClick={()=>setShowImport(true)}>📂 Import CSV</Btn>
       <Btn onClick={()=>setShowAdd(true)}>+ Add Part</Btn>
     </div>
-    <StagingPanel parts={parts} lps={lps} actions={actions} onOpen={p=>setMovePartOf(p)}/>
+    <StagingPanel parts={parts} lps={lps} actions={actions} labelPrintedAt={labelPrintedAt} onOpen={p=>setMovePartOf(p)}/>
     {movePartOf&&<MovePartModal part={movePartOf} parts={parts} lps={lps} actions={actions} onClose={()=>setMovePartOf(null)} onOpenLabels={onOpenLabels}/>}
     <div style={{display:"grid",gap:10}}>
       {filtered.map(p=>(
@@ -5983,7 +5992,7 @@ function MainApp({ user, onSignOut }) {
   },[]);
   const openLp=(id,pick=false)=>{ setLpFocus({id,pick}); setTab("lp"); };
   const openOrder=(id)=>{ setOrderFocus({id}); setTab("orders"); };
-  const {fabricators,parts,suppliers,lps,labelQueue,mfgBarcodes,supplierStock,packingSlipTypes,customers,
+  const {fabricators,parts,suppliers,lps,labelQueue,labelPrintedAt,mfgBarcodes,supplierStock,packingSlipTypes,customers,
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
     loading,error,actions}=useData();
   const replen=useReplenishmentForecast({parts,procurement,controlLines,packingSlipTypes,purchaseOrders,poLines,kitLines,orderLines,maintLines,orders,packingLines});
@@ -6076,12 +6085,12 @@ function MainApp({ user, onSignOut }) {
         {error&&<div style={{background:C.redLight,border:`1px solid ${C.redBorder}`,borderRadius:8,padding:"14px 18px",marginBottom:16,color:C.red,fontSize:13}}>❌ {error}</div>}
         {loading?<Spinner text="Loading from Supabase…"/>
           :tab==="scan"?<ScanTab orders={orders} onOpenLabels={()=>setTab("binlabels")} purchaseOrders={purchaseOrders} poLines={poLines} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} lps={lps} mfgBarcodes={mfgBarcodes} actions={actions}/>
-          :tab==="parts"?<PartsTab partFocus={partFocus} onPartFocusDone={()=>setPartFocus(null)} lps={lps} onOpenLabels={()=>setTab("binlabels")} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions}/>
+          :tab==="parts"?<PartsTab labelPrintedAt={labelPrintedAt} partFocus={partFocus} onPartFocusDone={()=>setPartFocus(null)} lps={lps} onOpenLabels={()=>setTab("binlabels")} replenByPart={replen.byPart} parts={parts} suppliers={suppliers} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions}/>
           :tab==="suppliers"?<SuppliersTab suppliers={suppliers} parts={parts} actions={actions} isAdmin={isAdmin}/>
           :tab==="customers"?<CustomersTab customers={customers} lps={lps} actions={actions}/>
           :tab==="inventory"?<InventoryTab parts={parts} suppliers={suppliers} replen={replen} onOpenReplenishment={()=>setTab("replenish")} mfgBarcodes={mfgBarcodes} supplierStock={supplierStock} actions={actions} lps={lps} onOpenLabels={()=>setTab("binlabels")} isAdmin={isAdmin} orders={orders} packingLines={packingLines} userEmail={user?.email}/>
           :tab==="lp"?<LicensePlatesTab fabricators={fabricators} lps={lps} supply={{orders,purchaseOrders,poLines}} parts={parts} customers={customers} packingSlipTypes={packingSlipTypes} mfgBarcodes={mfgBarcodes} actions={actions} focus={lpFocus} onFocusDone={()=>setLpFocus(null)} onOpenOrder={openOrder}/>
-          :tab==="binlabels"?<BinLabelsTab parts={parts.filter(isActive)} allParts={parts} labelQueue={labelQueue} actions={actions} ui={{C,Btn,Input,Sel,SectionTitle}}/>
+          :tab==="binlabels"?<BinLabelsTab parts={parts.filter(isActive)} allParts={parts} labelQueue={labelQueue} labelPrintedAt={labelPrintedAt} actions={actions} ui={{C,Btn,Input,Sel,SectionTitle}}/>
           :tab==="orders"?<OrdersTab packingLines={packingLines} packingSlipTypes={packingSlipTypes} lps={lps} orders={orders} orderLines={orderLines} maintLines={maintLines} customers={customers} vesselModels={vesselModels} controlLines={controlLines} maintKits={maintKits} kitLines={kitLines} parts={parts} actions={actions} focus={orderFocus} onFocusDone={()=>setOrderFocus(null)} onOpenLp={openLp}/>
           :tab==="controllists"?<ControlListsTab vesselModels={vesselModels} controlLines={controlLines} maintKits={maintKits} kitLines={kitLines} asmLines={asmLines} parts={parts} packingSlipTypes={packingSlipTypes} actions={actions}/>
           :tab==="replenish"?<ReplenishmentTab packingLines={packingLines} parts={parts} suppliers={suppliers} orders={orders} orderLines={orderLines} controlLines={controlLines} packingSlipTypes={packingSlipTypes} maintLines={maintLines} kitLines={kitLines} procurement={procurement} purchaseOrders={purchaseOrders} poLines={poLines} actions={actions}/>
