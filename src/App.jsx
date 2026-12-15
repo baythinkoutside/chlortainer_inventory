@@ -432,7 +432,7 @@ function useData() {
     await fetchAll();
   }
   // Bin moves: {to} places the part; {pending:true} pulls it and sets it aside; {inactiveReason} retires it.
-  async function movePart(partId,{to=null,pending=false,inactiveReason=null}={}){
+  async function movePart(partId,{to=null,pending=false,inactiveReason=null,refresh=true}={}){
     const {data:pr,error}=await _sb.from("parts").select("location,move_from,move_pending_at").eq("id",partId).single();
     if(error) throw new Error(error.message);
     const from=pr?.location||pr?.move_from||null;
@@ -448,7 +448,18 @@ function useData() {
       await dbRun(_sb.from("parts").update({location:null,move_from:from,move_pending_at:new Date().toISOString(),move_pending_by:getCurrentUser()?.email||null}).eq("id",partId));
       await logAudit("part_move_out","part",partId,{field:"location",from,to:null});
     }else throw new Error("Nothing to do.");
+    if(refresh) await fetchAll();
+  }
+  // Staging in bulk: send many parts to staging, or place many staged parts in one bin.
+  // Returns {ok:[ids], failed:[{id,error}]}; reloads once at the end.
+  async function movePartsBulk(partIds,opts={}){
+    const ok=[],failed=[];
+    for(const id of partIds){
+      try{ await movePart(id,{...opts,refresh:false}); ok.push(id); }
+      catch(e){ failed.push({id,error:e.message||String(e)}); }
+    }
     await fetchAll();
+    return {ok,failed};
   }
   async function updateStock(partId,newStock,details={}){
     const part=parts.find(p=>p.id===partId);
@@ -1216,7 +1227,7 @@ function useData() {
 
   return {fabricators,parts,suppliers,lps,labelQueue,mfgBarcodes,supplierStock,packingSlipTypes,customers,
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
-    loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,movePart,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
+    loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,movePart,movePartsBulk,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
       saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,assemblyLinesFor:(id)=>asmLines.filter(l=>l.assembly_part_id===id),updateListType,
       createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,substitutePart,queueItemLabels,updateLabelQueue,removeLabelQueue}};
@@ -2026,7 +2037,7 @@ function PickScreen({ lpId, lps, supply, parts, mfgBarcodes, actions, onClose })
               return <div key={idx} style={{background:done?"#F1FAF4":C.white,border:`2px solid ${done?"#6FBF8E":C.border}`,borderRadius:10,padding:12,display:"grid",gap:10}}>
                 <div style={{display:"flex",gap:12,alignItems:"flex-start"}}>
                   <div style={{flexShrink:0,minWidth:64,textAlign:"center",background:C.navy,color:C.amber,borderRadius:8,padding:"6px 8px",fontFamily:"monospace",fontWeight:800,fontSize:14}}>
-                    <div style={{fontSize:9,color:"#C9D3DE",letterSpacing:1}}>BIN</div>{isMovePending(p)?"⏳ MOVE":(p?.location||"—")}
+                    <div style={{fontSize:9,color:"#C9D3DE",letterSpacing:1}}>BIN</div>{isMovePending(p)?"📦 STAGING":(p?.location||"—")}
                   </div>
                   <div style={{flex:1,minWidth:0}}>
                     <div style={{fontWeight:800,fontSize:15,color:C.navy}}>{p?.description||it.description||"—"}</div>
@@ -2259,7 +2270,7 @@ const LOC_RE=/^(R\d+-S[1-6]-B\d{2}|FL-\d{2})$/;
 const BASE_RACKS=["R1","R2","R3"];   // add "R4" here when the 4th rack arrives
 const RACK_NAMES={R1:"Rack 1 · Common",R2:"Rack 2 · Ton / Double Ton",R3:"Rack 3 · 150",FL:"Floor"};
 const isMovePending=p=>!!p?.move_pending_at;
-const locText=p=>p?.location||(isMovePending(p)?"⏳ Move pending":"—");
+const locText=p=>p?.location||(isMovePending(p)?"📦 Staging":"—");
 function openPicksFor(partId,lps){
   return (lps||[]).filter(l=>lpIsPrep(l.status)&&(l.items||[]).some(i=>i.partId===partId&&i.source!=="direct"&&(i.picked||0)<i.qty));
 }
@@ -2268,7 +2279,7 @@ function MovePendingNote({ p }){
   const d=new Date(p.move_pending_at);
   return <div style={{display:"flex",gap:8,alignItems:"flex-start",padding:"10px 14px",borderRadius:7,background:C.warnBg,border:`1.5px solid ${C.warnBdr}`,color:C.warnText,fontSize:13}}>
     <span style={{fontSize:16}}>⏳</span>
-    <span><b>Move pending</b>: pulled{p.move_from?<> from <code>{p.move_from}</code></>:""} and set aside {d.toLocaleDateString()}{p.move_pending_by?` by ${p.move_pending_by}`:""}. Place it in a new bin or make it inactive.</span>
+    <span><b>In staging</b>: pulled{p.move_from?<> from <code>{p.move_from}</code></>:""} and set aside {d.toLocaleDateString()}{p.move_pending_by?` by ${p.move_pending_by}`:""}. Place it in a new bin or make it inactive.</span>
   </div>;
 }
 
@@ -2342,11 +2353,11 @@ function MovePartModal({ part, parts, lps, actions, onClose, onOpenLabels }){
     if(n!==(+live.stock||0)) await actions.countStock(live.id,n,{reason:"Move count",note:`Counted while moving from ${from||"—"}`});
   }
   const place=()=>run(async()=>{ await countIfNeeded(); await actions.movePart(live.id,{to}); },{placed:true,text:`${live.id} is now in ${to}.`});
-  const setAside=()=>run(async()=>{ await countIfNeeded(); await actions.movePart(live.id,{pending:true}); },{placed:false,text:`${live.id} is set aside as Move pending. Its bin label${from?` (${from})`:""} is no longer valid — take it off the bin.`});
+  const setAside=()=>run(async()=>{ await countIfNeeded(); await actions.movePart(live.id,{pending:true}); },{placed:false,text:`${live.id} is in staging. Its bin label${from?` (${from})`:""} is no longer valid — take it off the bin.`});
   const putBack=()=>run(()=>actions.movePart(live.id,{to:live.move_from}),{placed:true,text:`${live.id} is back in ${live.move_from}.`});
   async function makeInactive(){
     const r=window.prompt("Reason for marking this part inactive:","Obsolete per TGO"); if(r===null) return;
-    await run(()=>actions.movePart(live.id,{inactiveReason:r.trim()||"Inactive"}),{placed:false,text:`${live.id} is now inactive and off the Move pending list.`});
+    await run(()=>actions.movePart(live.id,{inactiveReason:r.trim()||"Inactive"}),{placed:false,text:`${live.id} is now inactive and off the staging list.`});
   }
 
   const box={background:C.offWhite,border:`1px solid ${C.border}`,borderRadius:7,padding:14};
@@ -2388,32 +2399,163 @@ function MovePartModal({ part, parts, lps, actions, onClose, onOpenLabels }){
             <Btn variant="navy" onClick={place} disabled={busy||!validTo}>{busy?"Saving…":"📍 Place here"}</Btn>
           </>
           : <>
-            <Btn variant="outline" onClick={setAside} disabled={busy}>⏳ Pull &amp; set aside</Btn>
+            <Btn variant="outline" onClick={setAside} disabled={busy}>📦 Send to staging</Btn>
             <Btn variant="navy" onClick={place} disabled={busy||!validTo}>{busy?"Saving…":"📍 Place now"}</Btn>
           </>}
       </div>
       {!pending&&<div style={{fontSize:12,color:C.textLight}}>
-        <b>Place now</b> when the new spot is ready. <b>Pull &amp; set aside</b> when it isn't yet — the part shows as Move pending until it's placed or made inactive.
+        <b>Place now</b> when the new spot is ready. <b>Send to staging</b> when it isn't yet — the part stays on the staging list until it's placed or made inactive.
       </div>}
     </div>}
   </Modal>;
 }
 
-// Parts waiting to be placed — shown at the top of Parts Catalog and on Scan.
-function MovePendingList({ parts, onOpen }){
-  const list=parts.filter(p=>isMovePending(p)&&isActive(p)).sort((a,b)=>String(a.move_pending_at).localeCompare(String(b.move_pending_at)));
-  if(!list.length) return null;
-  return <div style={{background:C.warnBg,border:`1.5px solid ${C.warnBdr}`,borderRadius:8,padding:14,marginBottom:16}}>
-    <div style={{fontSize:13,fontWeight:800,color:C.warnText,marginBottom:8}}>⏳ Move pending ({list.length}) — set aside, waiting for a new bin</div>
-    <div style={{display:"grid",gap:6}}>
-      {list.map(p=><div key={p.id} style={{display:"flex",alignItems:"center",gap:10,background:C.white,border:`1px solid ${C.border}`,borderRadius:6,padding:"8px 10px"}}>
-        <div style={{flex:1,minWidth:0}}>
-          <div style={{fontSize:13,fontWeight:700,color:C.navy}}><code>{p.id}</code> {p.description}</div>
-          <div style={{fontSize:11,color:C.textLight}}>{p.move_from?`was ${p.move_from} · `:""}{p.stock??0} {p.uom||"EA"} · since {new Date(p.move_pending_at).toLocaleDateString()}</div>
-        </div>
-        <Btn variant="navy" onClick={()=>onOpen(p)} style={{padding:"6px 12px",fontSize:12,flexShrink:0}}>📍 Place</Btn>
-      </div>)}
+// Staging: parts pulled from their bin and set aside until they get a new home.
+// Shown at the top of Parts Catalog, with the active parts that have no bin at all.
+const needsHome=p=>isActive(p)&&!isMovePending(p)&&!String(p.location||"").trim();
+const ago=t=>{ const d=Math.floor((Date.now()-new Date(t))/86400000); return d<=0?"today":d===1?"1 day":`${d} days`; };
+
+function BulkResult({ res }){
+  if(!res) return null;
+  return <div style={{display:"grid",gap:8}}>
+    {res.ok.length>0&&<div style={{padding:"12px 14px",borderRadius:7,background:C.greenBg,border:`1px solid ${C.greenBdr}`,color:C.greenText,fontSize:14,fontWeight:600}}>✅ {res.text}</div>}
+    {res.failed.length>0&&<div style={{padding:"10px 14px",borderRadius:7,background:C.redLight,border:`1px solid ${C.redBorder}`,color:C.red,fontSize:13}}>
+      ⚠ {res.failed.length} not moved:{res.failed.map(f=><div key={f.id}><code>{f.id}</code> {f.error}</div>)}
+    </div>}
+  </div>;
+}
+
+// Pull a whole bin, shelf or rack into staging in one step (e.g. before re-laying out a rack).
+function BulkStageModal({ parts, lps, actions, onClose }){
+  const racks=useMemo(()=>{
+    const s=new Set(BASE_RACKS);
+    parts.forEach(p=>{ const m=/^(R\d+)-/.exec(p.location||""); if(m) s.add(m[1]); });
+    return [...s].sort((a,b)=>+a.slice(1)-+b.slice(1));
+  },[parts]);
+  const [rack,setRack]=useState("");
+  const [shelf,setShelf]=useState("");
+  const [bin,setBin]=useState("");
+  const prefix=rack==="FL"?"FL-":rack?[rack,shelf,shelf&&bin].filter(Boolean).join("-"):"";
+  const inArea=useMemo(()=>!prefix?[]:parts.filter(p=>isActive(p)&&!isMovePending(p)&&String(p.location||"").startsWith(rack==="FL"?"FL-":prefix+(bin?"":"-")))
+    .sort((a,b)=>String(a.location).localeCompare(String(b.location))||a.id.localeCompare(b.id)),[parts,prefix,rack,bin]);
+  const [off,setOff]=useState({});   // ids unticked
+  const chosen=inArea.filter(p=>!off[p.id]);
+  const onPicks=chosen.filter(p=>openPicksFor(p.id,lps).length>0);
+  const [busy,setBusy]=useState(false);
+  const [res,setRes]=useState(null);
+  const pick={...inputStyle,width:"100%",padding:"9px 8px",fontSize:15,minHeight:44};
+  async function go(){
+    setBusy(true);
+    const r=await actions.movePartsBulk(chosen.map(p=>p.id),{pending:true});
+    setRes({...r,text:`${r.ok.length} part${r.ok.length===1?"":"s"} sent to staging. Take the old labels off ${prefix==="FL-"?"those floor spots":prefix}.`});
+    setBusy(false);
+  }
+  return <Modal title="📦 Send to staging" width={580} onClose={()=>!busy&&onClose()}>
+    {res?<div style={{display:"grid",gap:14}}><BulkResult res={res}/><div style={{display:"flex",justifyContent:"flex-end"}}><Btn variant="navy" onClick={onClose}>Done</Btn></div></div>
+    :<div style={{display:"grid",gap:14}}>
+      <div style={{fontSize:13,color:C.textMid}}>Pick a rack, shelf or single bin. Everything in it goes to staging and stays on the staging list until it's placed in a new bin.</div>
+      <div style={{display:"grid",gridTemplateColumns:rack==="FL"?"1fr":"1.4fr 1fr 1fr",gap:8}}>
+        <Field label="Rack"><select value={rack} style={pick} onChange={e=>{ setRack(e.target.value); setShelf(""); setBin(""); setOff({}); }}>
+          <option value="">Choose…</option>
+          {racks.map(r=><option key={r} value={r}>{RACK_NAMES[r]||`Rack ${r.slice(1)}`}</option>)}
+          <option value="FL">Floor (all spots)</option>
+        </select></Field>
+        {rack&&rack!=="FL"&&<>
+          <Field label="Shelf"><select value={shelf} style={pick} onChange={e=>{ setShelf(e.target.value); setBin(""); setOff({}); }}>
+            <option value="">All shelves</option>
+            {["S1","S2","S3","S4","S5","S6"].map(x=><option key={x} value={x}>{x}</option>)}
+          </select></Field>
+          <Field label="Bin"><select value={bin} style={pick} disabled={!shelf} onChange={e=>{ setBin(e.target.value); setOff({}); }}>
+            <option value="">All bins</option>
+            {["B01","B02","B03","B04","B05","B06"].map(x=><option key={x} value={x}>{x}</option>)}
+          </select></Field>
+        </>}
+      </div>
+      {prefix&&(inArea.length===0
+        ? <div style={{fontSize:13,color:C.textLight}}>No active parts are in {prefix==="FL-"?"floor spots":prefix} right now.</div>
+        : <div style={{border:`1px solid ${C.border}`,borderRadius:7,maxHeight:320,overflowY:"auto"}}>
+            {inArea.map(p=><label key={p.id} style={{display:"flex",gap:10,alignItems:"center",padding:"8px 12px",borderBottom:`1px solid ${C.border}`,cursor:"pointer",fontSize:13}}>
+              <input type="checkbox" checked={!off[p.id]} onChange={e=>setOff(o=>({...o,[p.id]:!e.target.checked}))} style={{width:18,height:18}}/>
+              <code style={{color:C.navy,fontWeight:700,minWidth:84}}>{p.location}</code>
+              <span style={{flex:1,minWidth:0}}><code>{p.id}</code> {p.description}</span>
+              <span style={{color:C.textLight,flexShrink:0}}>{p.stock??0} {p.uom||"EA"}</span>
+            </label>)}
+          </div>)}
+      {onPicks.length>0&&<div style={{padding:"10px 14px",borderRadius:7,background:C.redLight,border:`1px solid ${C.redBorder}`,color:C.red,fontSize:13}}>
+        ⚠ {onPicks.map(p=>p.id).join(", ")} {onPicks.length===1?"is":"are"} still to be picked on an open LP. Pick lists will show STAGING until {onPicks.length===1?"it's":"they're"} placed.
+      </div>}
+      <div style={{display:"flex",gap:8,justifyContent:"flex-end"}}>
+        <Btn variant="outline" onClick={onClose} disabled={busy}>Cancel</Btn>
+        <Btn variant="navy" onClick={go} disabled={busy||!chosen.length}>{busy?"Moving…":`📦 Send ${chosen.length} to staging`}</Btn>
+      </div>
+    </div>}
+  </Modal>;
+}
+
+// Place several staged (or never-binned) parts in one bin.
+function BulkPlaceModal({ list, parts, actions, onClose }){
+  const [to,setTo]=useState("");
+  const [busy,setBusy]=useState(false);
+  const [res,setRes]=useState(null);
+  async function go(){
+    setBusy(true);
+    const r=await actions.movePartsBulk(list.map(p=>p.id),{to});
+    setRes({...r,text:`${r.ok.length} part${r.ok.length===1?"":"s"} placed in ${to}. Their bin labels are flagged for reprint.`});
+    setBusy(false);
+  }
+  return <Modal title={`📍 Place ${list.length} part${list.length===1?"":"s"}`} width={560} onClose={()=>!busy&&onClose()}>
+    {res?<div style={{display:"grid",gap:14}}><BulkResult res={res}/><div style={{display:"flex",justifyContent:"flex-end"}}><Btn variant="navy" onClick={onClose}>Done</Btn></div></div>
+    :<div style={{display:"grid",gap:14}}>
+      <div style={{fontSize:13,color:C.textMid,display:"grid",gap:3}}>{list.map(p=><div key={p.id}><code style={{color:C.navy,fontWeight:700}}>{p.id}</code> {p.description}</div>)}</div>
+      <div style={{background:C.offWhite,border:`1px solid ${C.border}`,borderRadius:7,padding:14}}>
+        <div style={{fontSize:12,fontWeight:800,color:C.navy,textTransform:"uppercase",letterSpacing:.6,marginBottom:10}}>Place all in</div>
+        <LocationPicker value={to} onChange={setTo} parts={parts} selfId={null}/>
+      </div>
+      <div style={{display:"flex",gap:8,justifyContent:"flex-end"}}>
+        <Btn variant="outline" onClick={onClose} disabled={busy}>Cancel</Btn>
+        <Btn variant="navy" onClick={go} disabled={busy||!LOC_RE.test(to)}>{busy?"Saving…":`📍 Place ${list.length} here`}</Btn>
+      </div>
+    </div>}
+  </Modal>;
+}
+
+function StagingPanel({ parts, lps, actions, onOpen }){
+  const staged=parts.filter(p=>isMovePending(p)&&isActive(p)).sort((a,b)=>String(a.move_pending_at).localeCompare(String(b.move_pending_at)));
+  const homeless=parts.filter(needsHome).sort((a,b)=>a.id.localeCompare(b.id));
+  const [sel,setSel]=useState({});
+  const [showHomeless,setShowHomeless]=useState(false);
+  const [staging,setStaging]=useState(false);
+  const [placing,setPlacing]=useState(null);
+  const chosen=[...staged,...homeless].filter(p=>sel[p.id]);
+  const row=(p,sub)=><div key={p.id} style={{display:"flex",alignItems:"center",gap:10,background:C.white,border:`1px solid ${C.border}`,borderRadius:6,padding:"8px 10px"}}>
+    <input type="checkbox" checked={!!sel[p.id]} onChange={e=>setSel(s=>({...s,[p.id]:e.target.checked}))} style={{width:18,height:18,flexShrink:0}}/>
+    <div style={{flex:1,minWidth:0}}>
+      <div style={{fontSize:13,fontWeight:700,color:C.navy}}><code>{p.id}</code> {p.description}</div>
+      <div style={{fontSize:11,color:C.textLight}}>{sub}</div>
     </div>
+    <Btn variant="navy" onClick={()=>onOpen(p)} style={{padding:"6px 12px",fontSize:12,flexShrink:0}}>📍 Place</Btn>
+  </div>;
+  const old=p=>Date.now()-new Date(p.move_pending_at)>7*86400000;
+  return <div style={{background:staged.length?C.warnBg:C.offWhite,border:`1.5px solid ${staged.length?C.warnBdr:C.border}`,borderRadius:8,padding:14,marginBottom:16}}>
+    <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:staged.length||showHomeless?10:0}}>
+      <div style={{flex:1,minWidth:200,fontSize:13,fontWeight:800,color:staged.length?C.warnText:C.navy}}>
+        📦 Staging ({staged.length}){staged.length?" — set aside, waiting for a new bin":" — nothing set aside"}
+        {homeless.length>0&&<button onClick={()=>setShowHomeless(v=>!v)} style={{marginLeft:10,border:"none",background:"none",color:C.warnText,textDecoration:"underline",cursor:"pointer",fontSize:12,fontWeight:700}}>
+          {showHomeless?"Hide":"Show"} {homeless.length} with no bin
+        </button>}
+      </div>
+      {chosen.length>0&&<Btn variant="navy" onClick={()=>setPlacing(chosen)} style={{padding:"6px 12px",fontSize:12}}>📍 Place {chosen.length} selected…</Btn>}
+      <Btn variant="outline" onClick={()=>setStaging(true)} style={{padding:"6px 12px",fontSize:12}}>📦 Send a bin / shelf / rack to staging</Btn>
+    </div>
+    {staged.length>0&&<div style={{display:"grid",gap:6}}>
+      {staged.map(p=>row(p,<>{p.move_from?`was ${p.move_from} · `:""}{p.stock??0} {p.uom||"EA"} · in staging {ago(p.move_pending_at)}{old(p)&&<b style={{color:C.red}}> · over a week, still needs a home</b>}</>))}
+    </div>}
+    {showHomeless&&homeless.length>0&&<div style={{marginTop:staged.length?12:0}}>
+      <div style={{fontSize:12,fontWeight:800,color:C.textMid,marginBottom:6}}>No bin assigned ({homeless.length}) — active parts that were never given a location</div>
+      <div style={{display:"grid",gap:6}}>{homeless.map(p=>row(p,<>{p.category||"—"} · {p.stock??0} {p.uom||"EA"}</>))}</div>
+    </div>}
+    {staging&&<BulkStageModal parts={parts} lps={lps} actions={actions} onClose={()=>setStaging(false)}/>}
+    {placing&&<BulkPlaceModal list={placing} parts={parts} actions={actions} onClose={()=>{ setPlacing(null); setSel({}); }}/>}
   </div>;
 }
 
@@ -2451,7 +2593,7 @@ function PartsTab({ parts, suppliers, mfgBarcodes, supplierStock, actions, reple
       <Btn variant="outline" onClick={()=>setShowImport(true)}>📂 Import CSV</Btn>
       <Btn onClick={()=>setShowAdd(true)}>+ Add Part</Btn>
     </div>
-    <MovePendingList parts={parts} onOpen={p=>setMovePartOf(p)}/>
+    <StagingPanel parts={parts} lps={lps} actions={actions} onOpen={p=>setMovePartOf(p)}/>
     {movePartOf&&<MovePartModal part={movePartOf} parts={parts} lps={lps} actions={actions} onClose={()=>setMovePartOf(null)} onOpenLabels={onOpenLabels}/>}
     <div style={{display:"grid",gap:10}}>
       {filtered.map(p=>(
@@ -3437,7 +3579,7 @@ async function printLicensePlate({ lp, items, parts, customer, packingSlipTypes=
       <td class="qty">${esc(it.qty)}<div class="uom">${esc(p?.uom||"EA")}</div>${short}</td>
       <td class="pn"><b>${esc(it.partId)}</b>${p?.legacy_part_no?`<div class="old">Old #${esc(p.legacy_part_no)}</div>`:""}</td>
       <td class="desc">${esc(p?.description||it.description||"—")}</td>
-      <td class="bin">${esc(p?.location||(isMovePending(p)?"MOVE PENDING":""))}</td>
+      <td class="bin">${esc(p?.location||(isMovePending(p)?"STAGING":""))}</td>
       <td class="bcc lbc">${bcSvg(it.partId,"line")}</td>
       <td class="ph">${p?.image_url?`<img src="${esc(p.image_url)}" alt="">`:""}</td>
     </tr>`;
