@@ -120,7 +120,7 @@ function savePrefs(p) {
 }
 
 // Bin label "Changed since" filter (parts.label_changed_at is set by a database trigger).
-const CHANGED_OPTS = [["", "Changed: any time (all parts)"], ["last", "Changed since last bin label print"],
+const CHANGED_OPTS = [["", "Changed: any time (all parts)"], ["last", "Needs a new label (changed since it was last printed)"],
   ["7", "Changed in the last 7 days"], ["30", "Changed in the last 30 days"], ["date", "Changed since date…"]];
 function daysAgoISO(n) {
   const d = new Date(); d.setDate(d.getDate() - n);
@@ -128,7 +128,7 @@ function daysAgoISO(n) {
 }
 function changedCutoff(mode, since, lastPrint) {
   const at = (s) => { const d = new Date(s); return isNaN(d) ? null : d; };
-  if (mode === "last") return lastPrint ? at(lastPrint) : null;
+  if (mode === "last") return null;   // per part: see needsNewLabel
   if (mode === "7" || mode === "30") return at(`${daysAgoISO(+mode)}T00:00:00`);
   if (mode === "date") return since ? at(`${since}T00:00:00`) : null;
   return null;
@@ -357,24 +357,25 @@ function savedBinSetup() {
   return { prefs, sizeKey, size: LABEL_SIZES[sizeKey] };
 }
 export function binLabelStockName() { return savedBinSetup().size.name; }
-// Since the last bin label print on this device, or since midnight today if it has never printed.
-export function newLabelCutoff() {
-  const { prefs } = savedBinSetup();
-  const t = prefs.lastBinPrint ? new Date(prefs.lastBinPrint) : null;
-  if (t && !isNaN(t)) return { at: t, text: "since the last bin label print" };
-  const d = new Date(); d.setHours(0, 0, 0, 0);
-  return { at: d, text: "today" };
+// Bin label prints are recorded in the shared audit log (action bin_labels_printed, details.parts = ids),
+// so every device knows which labels are already printed. A part needs a new bin label when it is in a
+// bin and its label content changed after its last recorded print. Changes before LABEL_BASELINE count as
+// printed (labels were done on the Bin Labels tab before prints were recorded).
+export const LABEL_BASELINE = "2026-12-15T16:30:00Z";
+export function needsNewLabel(p, printedAt = {}) {
+  if (p.active === false || p.move_pending_at || !String(p.location || "").trim() || !p.label_changed_at) return false;
+  const changed = new Date(p.label_changed_at);
+  const printed = printedAt[p.id] && new Date(printedAt[p.id]) > new Date(LABEL_BASELINE) ? new Date(printedAt[p.id]) : new Date(LABEL_BASELINE);
+  return changed > printed;
 }
-// Parts in a bin whose label content changed after the cutoff (placed, moved, renamed…).
-export function partsNeedingNewLabels(parts, cutoff = newLabelCutoff().at) {
-  return parts.filter((p) => p.active !== false && !p.move_pending_at && String(p.location || "").trim() &&
-    p.label_changed_at && new Date(p.label_changed_at) >= cutoff).sort(byLoc);
+export function partsNeedingNewLabels(parts, printedAt = {}) {
+  return parts.filter((p) => needsNewLabel(p, printedAt)).sort(byLoc);
 }
-export function printBinLabelsBatch(parts) {
+export function printBinLabelsBatch(parts, actions) {
   const { prefs, sizeKey, size } = savedBinSetup();
   const all = { ...(prefs.cal ? { avery5160adj: prefs.cal } : {}), ...(prefs.cals || {}) };
   const cal = cleanCal(all[sizeKey], defCal(size));
-  savePrefs({ ...prefs, lastBinPrint: new Date().toISOString() });
+  actions?.recordBinLabelPrint?.(parts.map((p) => p.id));
   return printBinLabels([...parts].sort(byLoc), sizeKey,
     { showPhoto: prefs.showPhoto ?? true, showMin: prefs.showMin ?? true, showLoc: prefs.showLoc ?? true, skip: 0, cal }, true);
 }
@@ -450,7 +451,7 @@ function PrintQueue({ queue, allParts, actions, itemKey, setItemKey, ui }) {
   );
 }
 
-export default function BinLabelsTab({ parts, allParts = parts, labelQueue = [], actions, ui }) {
+export default function BinLabelsTab({ parts, allParts = parts, labelQueue = [], labelPrintedAt = {}, actions, ui }) {
   const { C, Btn, Input, Sel, SectionTitle } = ui;
   const prefs = useMemo(loadPrefs, []);
   const [kind, setKind] = useState(prefs.kind === "item" ? "item" : "bin");
@@ -487,6 +488,7 @@ export default function BinLabelsTab({ parts, allParts = parts, labelQueue = [],
   const zoneCount = useMemo(() => { const c = {}; parts.forEach((p) => { const z = zoneOf(p.location); c[z] = (c[z] || 0) + 1; }); return c; }, [parts]);
   const cats = useMemo(() => [...new Set(parts.map((p) => p.category).filter(Boolean))].sort(), [parts]);
   const shown = sorted.filter((p) =>
+    (changed !== "last" || needsNewLabel(p, labelPrintedAt)) &&
     (!cutoff || (p.label_changed_at && new Date(p.label_changed_at) >= cutoff && String(p.location || "").trim())) &&
     (!zone || zoneOf(p.location) === zone) &&
     (!cat || p.category === cat) &&
@@ -510,6 +512,7 @@ export default function BinLabelsTab({ parts, allParts = parts, labelQueue = [],
     if (printedAt !== lastPrint) setLastPrint(printedAt);
     savePrefs({ kind, sizeKey: binKey, itemKey, showPhoto, showMin, showLoc, order, changed, since, lastBinPrint: printedAt, cals: { ...cleanCals(), ...(size.adjustable ? { [sizeKey]: c } : {}) } });
     printBinLabels(list, sizeKey, { showPhoto, showMin, showLoc, skip, cal: c }, auto);
+    if (auto && kind === "bin") actions?.recordBinLabelPrint?.(chosen.map((p) => p.id));
   };
 
   const chk = { display: "flex", alignItems: "center", gap: 6, fontSize: 13, color: C.textDark, cursor: "pointer" };
@@ -573,8 +576,7 @@ export default function BinLabelsTab({ parts, allParts = parts, labelQueue = [],
           <option value="id">Order: part number</option>
         </Sel>
         <Sel value={changed} onChange={(e) => setChanged(e.target.value)}>
-          {CHANGED_OPTS.map(([k, l]) => <option key={k} value={k} disabled={k === "last" && !lastPrint}>
-            {k === "last" ? `${l}${lastPrint ? ` (${fmtDay(lastPrint)})` : " — none yet"}` : l}</option>)}
+          {CHANGED_OPTS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
         </Sel>
         {changed === "date" && <Input type="date" value={since} max={daysAgoISO(0)} onChange={(e) => setSince(e.target.value)} style={{ width: 160 }} />}
         <div style={{ flex: "1 1 220px" }}><Input placeholder="Search part # or description…" value={q} onChange={(e) => setQ(e.target.value)} style={{ width: "100%" }} /></div>
@@ -596,11 +598,11 @@ export default function BinLabelsTab({ parts, allParts = parts, labelQueue = [],
             <span style={{ fontFamily: "monospace", fontWeight: 700, color: C.navy, fontSize: 12, minWidth: 92 }}>{p.location || "—"}</span>
             <span style={{ fontFamily: "monospace", fontWeight: 700, color: C.amber, fontSize: 12, minWidth: 74 }}>{p.id}</span>
             <span style={{ fontSize: 13, color: C.textDark, flex: 1 }}>{p.description}</span>
-            {cutoff && p.label_changed_at && <span title="Bin label content last changed" style={{ fontSize: 11, fontWeight: 700, color: C.amber, whiteSpace: "nowrap" }}>Changed {fmtDay(p.label_changed_at)}</span>}
+            {(cutoff || changed === "last") && p.label_changed_at && <span title="Bin label content last changed" style={{ fontSize: 11, fontWeight: 700, color: C.amber, whiteSpace: "nowrap" }}>Changed {fmtDay(p.label_changed_at)}</span>}
             <span style={{ fontSize: 11, color: C.textLight }}>{kind === "item" ? `${p.stock ?? 0} ${p.uom || "EA"} on hand` : `${p.uom}${+p.minStock > 0 ? ` · Min ${p.minStock}` : ""}`}</span>
           </label>
         ))}
-        {!shown.length && <div style={{ padding: 32, textAlign: "center", color: C.textLight }}>{cutoff ? `No bin label changes since ${fmtDay(cutoff)}.` : "No parts match."}</div>}
+        {!shown.length && <div style={{ padding: 32, textAlign: "center", color: C.textLight }}>{changed === "last" ? "Every bin label is up to date." : cutoff ? `No bin label changes since ${fmtDay(cutoff)}.` : "No parts match."}</div>}
       </div>
     </div>
   );
