@@ -432,6 +432,16 @@ function useData() {
     await _sb.from("parts").update({ image_url: null }).eq("id", partId);
     await logAudit("image_remove","part",partId,{});
   }
+  async function updatePartDescription(partId,description){
+    const to=String(description||"").trim().replace(/\s+/g," ");
+    if(!to) throw new Error("The description can't be blank.");
+    const {data:pr,error}=await _sb.from("parts").select("description").eq("id",partId).single();
+    if(error) throw new Error(error.message);
+    if(pr.description===to) return;
+    await dbRun(_sb.from("parts").update({description:to}).eq("id",partId));
+    await logAudit("part_description","part",partId,{field:"description",from:pr.description,to});
+    await fetchAll();
+  }
   async function setPartActive(partId,active,reason=""){
     await dbRun(_sb.from("parts").update({active,inactive_reason:active?null:(reason||null)}).eq("id",partId));
     await logAudit(active?"part_reactivate":"part_deactivate","part",partId,{reason:reason||undefined});
@@ -1293,7 +1303,7 @@ function useData() {
 
   return {fabricators,parts,suppliers,lps,labelQueue,labelPrintedAt,mfgBarcodes,supplierStock,packingSlipTypes,customers,
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
-    loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,setShipsDirect,setStockedAt,setFabStock,moveFabStock,allFabricators:fabricators,movePart,movePartsBulk,recordBinLabelPrint,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
+    loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,setShipsDirect,setStockedAt,setFabStock,moveFabStock,allFabricators:fabricators,movePart,movePartsBulk,recordBinLabelPrint,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,updatePartDescription,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
       saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,assemblyLinesFor:(id)=>asmLines.filter(l=>l.assembly_part_id===id),updateListType,
       createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,substitutePart,queueItemLabels,updateLabelQueue,removeLabelQueue}};
@@ -2841,6 +2851,16 @@ function PartsTab({ labelPrintedAt, parts, suppliers, mfgBarcodes, supplierStock
 function PartDetailModal({ part, suppliers, parts, mfgBarcodes, supplierStock, actions, onClose, replenByPart, lps, onOpenLabels }) {
   const [moving,setMoving]=useState(false);
   const live=parts.find(x=>x.id===part.id)||part;
+  const [descDraft,setDescDraft]=useState(null);   // null = not editing
+  const [descErr,setDescErr]=useState("");
+  const descChanged=descDraft!=null&&descDraft.trim()!==(live.description||"");
+  async function saveDesc(){
+    if(saving||!descDraft.trim()) return;
+    setSaving(true); setDescErr("");
+    try{ await actions.updatePartDescription(live.id,descDraft); setDescDraft(null); }
+    catch(e){ setDescErr("Could not save: "+(e.message||e)); }
+    setSaving(false);
+  }
   const partMfgBarcodes=mfgBarcodes.filter(m=>m.part_id===live.id);
   const partSupplierStock=supplierStock.filter(s=>s.part_id===live.id);
   const [addSupForm,setAddSupForm]=useState({supplierId:"",mfgPartNo:"",leadDays:"",unitCost:""});
@@ -2901,7 +2921,7 @@ function PartDetailModal({ part, suppliers, parts, mfgBarcodes, supplierStock, a
     e.target.value="";
   }
 
-  return <Modal title={live.id} onClose={onClose}>
+  return <Modal title={live.id} onClose={onClose} confirmClose={descChanged?"Discard the description change?":null}>
     <div style={{display:"grid",gap:20}}>
       <div style={{display:"flex",flexDirection:"column",alignItems:"center",padding:"14px 0",background:C.offWhite,borderRadius:6,gap:10}}>
         {/* Part image */}
@@ -2960,7 +2980,24 @@ function PartDetailModal({ part, suppliers, parts, mfgBarcodes, supplierStock, a
       <ShipsFromControl part={live} actions={actions}/>
       {moving&&<MovePartModal part={live} parts={parts} lps={lps} actions={actions} onClose={()=>setMoving(false)} onOpenLabels={()=>{ onClose(); onOpenLabels&&onOpenLabels(); }}/>}
       <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:12}}>
-        {[["Description",live.description],["Category",<Badge color="navy">{live.category}</Badge>],
+        <div style={{gridColumn:"1 / -1"}}>
+          <div style={{fontSize:11,color:C.textLight,textTransform:"uppercase",letterSpacing:.6,marginBottom:4}}>Description</div>
+          {descDraft==null
+            ? <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+                <span style={{fontSize:14,fontWeight:600,color:C.textDark}}>{live.description}</span>
+                <Btn variant="outline" onClick={()=>{setDescErr("");setDescDraft(live.description||"");}} style={{padding:"4px 10px",fontSize:11}}>✏️ Edit</Btn>
+              </div>
+            : <div style={{display:"grid",gap:8}}>
+                <Input autoFocus aria-label="Description" value={descDraft} onChange={e=>setDescDraft(e.target.value)} onKeyDown={e=>{if(e.key==="Enter")saveDesc();}} style={{width:"100%"}}/>
+                <div style={{fontSize:11,color:C.textLight}}>Packing slips, labels and pick lists print this. Match the QuickBooks description.</div>
+                {descErr&&<div style={{color:C.red,fontSize:12}}>⚠ {descErr}</div>}
+                <div style={{display:"flex",gap:8}}>
+                  <Btn variant="outline" disabled={saving} onClick={()=>setDescDraft(null)} style={{padding:"5px 12px",fontSize:12}}>Cancel</Btn>
+                  <Btn disabled={saving||!descChanged||!descDraft.trim()} onClick={saveDesc} style={{padding:"5px 12px",fontSize:12}}>{saving?"Saving…":"Save"}</Btn>
+                </div>
+              </div>}
+        </div>
+        {[["Category",<Badge color="navy">{live.category}</Badge>],
           ["Location",live.atFab?<span style={{color:"#1D4E89"}}>🏭 At the fabricators</span>:live.directFrom?<span style={{color:C.amber}}>🚚 Direct from {live.directFrom}</span>:<span style={{display:"inline-flex",alignItems:"center",gap:8,flexWrap:"wrap"}}><span style={{fontFamily:"monospace",fontSize:14,color:isMovePending(live)?C.warnText:C.navy}}>{locText(live)}</span>
             {isActive(live)&&<Btn variant="outline" onClick={()=>setMoving(true)} style={{padding:"4px 10px",fontSize:11}}>📍 {isMovePending(live)?"Place":"Move"}</Btn>}</span>],["UOM",live.uom]]
           .map(([l,v])=><div key={l}><div style={{fontSize:11,color:C.textLight,textTransform:"uppercase",letterSpacing:.6,marginBottom:4}}>{l}</div><div style={{fontSize:14,fontWeight:600,color:C.textDark}}>{v}</div></div>)}
@@ -6427,7 +6464,7 @@ function AuditLogTab() {
   },[]);
 
   const actionLabels={
-    stock_adjust:"Stock Adjust",part_add:"Part Added",supplier_add:"Supplier Added",
+    stock_adjust:"Stock Adjust",part_add:"Part Added",part_description:"Description Changed",supplier_add:"Supplier Added",
     supplier_link:"Supplier Linked",supplier_unlink:"Supplier Unlinked",
     lp_create:"LP Created",lp_status:"LP Status",barcode_add:"Barcode Added",barcode_remove:"Barcode Removed",
     order_create:"Order Created",order_edit:"Order Edited",order_delete:"Order Deleted",
@@ -6441,7 +6478,7 @@ function AuditLogTab() {
     part_move:"Part Moved",part_move_out:"Move Pending",part_move_in:"Part Placed",user_invite:"User Invited",user_update:"User Edited",user_deactivate:"User Deactivated",user_reactivate:"User Reactivated",user_remove:"User Removed",
   };
   const actionColors={
-    stock_adjust:"green",part_add:"blue",supplier_add:"blue",supplier_link:"navy",
+    stock_adjust:"green",part_add:"blue",part_description:"navy",supplier_add:"blue",supplier_link:"navy",
     supplier_unlink:"red",lp_create:"amber",lp_status:"amber",barcode_add:"navy",barcode_remove:"red",
     order_create:"blue",order_edit:"blue",order_delete:"red",order_line_add:"blue",order_line_edit:"blue",order_line_delete:"red",
     part_substitute:"amber",maint_line_add:"navy",maint_line_edit:"navy",maint_line_delete:"red",
