@@ -1174,8 +1174,13 @@ function useData() {
     await logAudit("order_create","order",id,{order_type:form.order_type,quote_number:form.quote_number,po_number:form.po_number,project_name:form.project_name});
     await fetchAll(); return id;
   }
+  // The ship date lives on the order, so every packing list and license plate on the order shares it.
+  // Part lines that were due on the old ship date (sales order import sets them that way) move with it.
   async function updateOrder(id,changes){
+    const oldShip=orders.find(o=>o.id===id)?.ship_date||null;
     await dbRun(_sb.from("orders").update(changes).eq("id",id));
+    if(oldShip&&changes.ship_date&&changes.ship_date!==oldShip)
+      await dbRun(_sb.from("maintenance_order_lines").update({needed_by:changes.ship_date}).eq("order_id",id).eq("status","Open").eq("needed_by",oldShip));
     await logAudit("order_edit","order",id,changes); await fetchAll();
   }
   // Deletes an order together with its license plates. Picked parts go back to stock first. A license
@@ -2004,6 +2009,8 @@ function lpAvailability(lp, lps, parts, ctx={}){
   }
   return {byIdx,summary,shipDate:myShip.date};
 }
+// Date boxes report half-typed years (0002-01-05), so check before saving.
+const shipDateOk=d=>!d||(d>="2020-01-01"&&d<="2099-12-31");
 const fmtShort=d=>d?new Date(d+"T12:00:00").toLocaleDateString(undefined,{month:"short",day:"numeric"}):"";
 // Small one-line stock status for a pick/LP line.
 function StockStatusLine({ a, uom="" }){
@@ -3792,7 +3799,7 @@ const lpAtFabricator=s=>s==="Sent to Fabricator"||s==="Received"||s==="Received 
 // Letter-size, table layout: grouped by packing list type (Main / Loose / Spare…), then by box,
 // lines in bin order. Direct-ship items listed separately. Photos and line barcodes can be
 // switched off in the print window before printing.
-async function printLicensePlate({ lp, items, parts, customer, packingSlipTypes=[], fabricator, fabricators=[] }){
+async function printLicensePlate({ lp, shipDate, items, parts, customer, packingSlipTypes=[], fabricator, fabricators=[] }){
   const w=window.open("","_blank");           // open first, inside the click, so pop-up blockers allow it
   if(!w){ alert("Allow pop-ups to print the license plate."); return; }
   w.document.write("<p style='font:14px Arial;padding:24px'>Preparing license plate…</p>");
@@ -3946,7 +3953,7 @@ body.no-photos .ph{display:none}body.no-bc .lbc{display:none}body.no-bins .bin{d
     <div class="co">ChlorTainer<small>TGO Technologies · License Plate / Packing List</small></div>
     <div class="kvs">
       ${kv("Customer",customer?.name)}${kv("Ship to",lp.destination&&lp.destination!==customer?.name?lp.destination:"")}
-      ${kv("Order",lp.order_id)}${kv("Quote",lp.quote_number)}${kv("Customer PO",lp.po_number)}${kv("Created",created)}
+      ${kv("Order",lp.order_id)}${kv("Quote",lp.quote_number)}${kv("Customer PO",lp.po_number)}${kv("Ship date",shipDate?fmtDate(shipDate):"")}${kv("Created",created)}
       ${kv("Fabricator",fabricator?.name)}
     </div>
     ${addr?`<div class="kv" style="margin-top:6px"><span>Address</span><b style="font-weight:400">${addr}</b></div>`:""}
@@ -4000,6 +4007,18 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
     setSaveState({s:"saving",err:""});
     try{ await actions.updateLP(lp.id,changes,meta); setSaveState({s:"saved",err:""}); return true; }
     catch(e){ setSaveState({s:"error",err:e.message||String(e)}); return false; }
+  }
+  // Ship date is kept on the order: one date for all of its packing lists and license plates.
+  const order=lp.order_id?(supply?.orders||[]).find(o=>o.id===lp.order_id):null;
+  const otherLps=order?lps.filter(l=>l.order_id===order.id&&l.id!==lp.id&&l.status!=="Cancelled").length:0;
+  const [shipDate,setShipDate]=useState(order?.ship_date||"");
+  useEffect(()=>{ setShipDate(order?.ship_date||""); },[order?.ship_date]);
+  async function saveShipDate(){
+    if(!order||shipDate===(order.ship_date||"")) return;
+    if(!shipDateOk(shipDate)){ setSaveState({s:"error",err:"check the year on the ship date."}); return; }
+    setSaveState({s:"saving",err:""});
+    try{ await actions.updateOrder(order.id,{ship_date:shipDate||null}); setSaveState({s:"saved",err:""}); }
+    catch(e){ setShipDate(order.ship_date||""); setSaveState({s:"error",err:e.message||String(e)}); }
   }
   const saveFields=(changes)=>persist(changes,{field_edit:Object.keys(changes)});
   function queueItemsSave(next){
@@ -4161,7 +4180,7 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
               <Btn variant="navy" style={{justifyContent:"center",minHeight:44}} onClick={syncFromOrder}>🔄 Update from order</Btn>
             </div>
           : <div style={{fontSize:11,color:C.greenText}}>✓ Lines match order {lp.order_id}</div>)}
-        <Btn variant="outline" style={{padding:"6px 14px",fontSize:12}} onClick={()=>printLicensePlate({lp:{...lp,type,status,destination,quote_number:quoteNumber,po_number:poNumber,packing_slip_type:packingSlipType},items,parts,customer,packingSlipTypes,fabricators,fabricator:(fabricators||[]).find(f=>f.id===(fabricatorId||lp.fabricator_id))})}>🖨️ Print License Plate</Btn>
+        <Btn variant="outline" style={{padding:"6px 14px",fontSize:12}} onClick={()=>printLicensePlate({shipDate:shipDateOk(shipDate)?shipDate:order?.ship_date,lp:{...lp,type,status,destination,quote_number:quoteNumber,po_number:poNumber,packing_slip_type:packingSlipType},items,parts,customer,packingSlipTypes,fabricators,fabricator:(fabricators||[]).find(f=>f.id===(fabricatorId||lp.fabricator_id))})}>🖨️ Print License Plate</Btn>
         <Btn variant="outline" style={{padding:"6px 14px",fontSize:12}} onClick={()=>setLblOpen(o=>!o)}>🏷️ Box Labels {lblOpen?"▲":"▼"}</Btn>
         {lblOpen&&(()=>{
           const lpNow={...lp,type,status,destination,quote_number:quoteNumber,po_number:poNumber,packing_slip_type:packingSlipType};
@@ -4211,6 +4230,11 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
         {isPending&&type==="Outbound"&&shortLines.length>0&&<div style={{fontSize:12,color:C.warnText}}>{shortLines.length} line{shortLines.length>1?"s":""} not fully picked. You will be asked to confirm before shipping short.</div>}
         {saveNote&&<div style={{fontSize:12,fontWeight:600,color:saveNote[1]}}>{saveNote[0]}</div>}
       </div>
+
+      {order&&status!=="Cancelled"&&<div>
+        <Input label="Ship date" type="date" value={shipDate} onChange={e=>setShipDate(e.target.value)} onBlur={saveShipDate}/>
+        <div style={{fontSize:12,color:C.textMid,marginTop:4}}>Applies to every packing slip on this license plate{otherLps>0?`, and to the ${otherLps} other license plate${otherLps>1?"s":""} on order ${order.id}`:""}.</div>
+      </div>}
 
       {/* Editable fields — only when Pending (each saves on its own) */}
       {isPending
@@ -5092,7 +5116,7 @@ function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actio
       </label>
     </div>
     {groups.map(g=><div key={g.n} style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:8,fontSize:12,borderTop:`1px solid ${C.border}`,paddingTop:6}}>
-      <span><b>{g.n}</b> · {g.rows.length} lines{g.rows[0].slip_date?` · slip ${fmtDate(g.rows[0].slip_date)}`:""}{g.rows[0].source_file?` · ${g.rows[0].source_file}`:""}</span>
+      <span><b>{g.n}</b> · {g.rows.length} lines{order.ship_date?` · ships ${fmtDate(order.ship_date)}`:""}{g.rows[0].slip_date?` · QuickBooks slip dated ${fmtDate(g.rows[0].slip_date)}`:""}{g.rows[0].source_file?` · ${g.rows[0].source_file}`:""}</span>
       <button disabled={busy} onClick={()=>{if(window.confirm(`Remove the ${g.n} packing list from this order?`))run(()=>actions.deletePackingList(order.id,g.n));}} style={{border:`1px solid ${C.redBorder}`,background:C.white,color:C.red,borderRadius:4,padding:"2px 8px",fontSize:12,cursor:"pointer"}}>Remove</button>
     </div>)}
     {msg&&<div style={{marginTop:8,fontSize:12,fontWeight:600,color:msg.ok?C.greenText:C.red}}>{msg.text}</div>}
@@ -5232,11 +5256,11 @@ function OrderLpPanel({ order, lps, actions, disabled, packingCount=0, onOpenLp 
 }
 
 function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customers, orderLines, maintLines, vesselModels, controlLines, maintKits, kitLines, parts, actions, onClose, onOpenLp }) {
-  const [f,setF]=useState({order_type:order.order_type||"manufacturing",customer_id:order.customer_id||"",quote_number:order.quote_number||"",po_number:order.po_number||"",project_name:order.project_name||"",notes:order.notes||"",status:order.status||"Open"});
+  const [f,setF]=useState({order_type:order.order_type||"manufacturing",customer_id:order.customer_id||"",quote_number:order.quote_number||"",po_number:order.po_number||"",project_name:order.project_name||"",notes:order.notes||"",status:order.status||"Open",ship_date:order.ship_date||""});
   const [busy,run]=useRun();
   const set=(k)=>(e)=>setF(p=>({...p,[k]:e.target.value}));
   const isMaint=(order.order_type||"manufacturing")==="maintenance";
-  const dirty=["order_type","customer_id","quote_number","po_number","project_name","notes","status"].some(k=>(f[k]||"")!==(order[k]||(k==="status"?"Open":k==="order_type"?"manufacturing":"")));
+  const dirty=["order_type","customer_id","quote_number","po_number","project_name","notes","status","ship_date"].some(k=>(f[k]||"")!==(order[k]||(k==="status"?"Open":k==="order_type"?"manufacturing":"")));
   // Lines of the current type are hidden (not deleted) after a type change, so say so before saving.
   const typeChanged=f.order_type!==(order.order_type||"manufacturing");
   const oldTypeLines=isMaint?maintLines.filter(l=>l.order_id===order.id).length:orderLines.filter(l=>l.order_id===order.id).length;
@@ -5249,8 +5273,9 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
     ...(lps||[]).filter(l=>l.order_id===order.id&&lpIsPrep(l.status)).flatMap(l=>(l.items||[]).map(i=>i.partId)),
   ].filter(Boolean))].sort();
   function saveDetails(){
+    if(!shipDateOk(f.ship_date)){ window.alert("Check the year on the ship date."); return; }
     if(typeChanged&&oldTypeLines>0&&!window.confirm(`This order has ${oldTypeLines} ${isMaint?"purchase order":"vessel"} line(s). After changing it to ${typeLabel(f.order_type)} they are hidden on this order${isMaint?" but still count as demand in Replenishment":""}. Change the type anyway?`)) return;
-    run(()=>actions.updateOrder(order.id,{order_type:f.order_type,customer_id:f.customer_id||null,quote_number:f.quote_number||null,po_number:f.po_number||null,project_name:f.project_name||null,notes:f.notes||null,status:f.status}));
+    run(()=>actions.updateOrder(order.id,{order_type:f.order_type,customer_id:f.customer_id||null,quote_number:f.quote_number||null,po_number:f.po_number||null,project_name:f.project_name||null,notes:f.notes||null,status:f.status,ship_date:f.ship_date||null}));
   }
   function deleteThisOrder(){
     const mine=(lps||[]).filter(l=>l.order_id===order.id);
@@ -5283,7 +5308,10 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
           <Input label="Quote number" value={f.quote_number} onChange={set("quote_number")}/>
           <Input label="Customer P.O. number" value={f.po_number} onChange={set("po_number")}/>
         </div>
-        <Input label="Project name" value={f.project_name} onChange={set("project_name")}/>
+        <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:10}}>
+          <Input label="Project name" value={f.project_name} onChange={set("project_name")}/>
+          <Input label="Ship date (all packing slips)" type="date" value={f.ship_date} onChange={set("ship_date")}/>
+        </div>
         <Input label="Notes" value={f.notes} onChange={set("notes")}/>
         <Sel label="Order status" value={f.status} onChange={set("status")}><option>Open</option><option>Closed</option><option>Cancelled</option></Sel>
         <div style={{display:"flex",justifyContent:"space-between",gap:8}}>
