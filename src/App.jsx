@@ -1178,9 +1178,26 @@ function useData() {
     await dbRun(_sb.from("orders").update(changes).eq("id",id));
     await logAudit("order_edit","order",id,changes); await fetchAll();
   }
+  // Deletes an order together with its license plates. Picked parts go back to stock first. A license
+  // plate that has left TGO is a shipping record, so an order that has one can't be deleted.
   async function deleteOrder(id){
-    await dbRun(_sb.from("orders").delete().eq("id",id));
-    await logAudit("order_delete","order",id,{}); await fetchAll();
+    try{
+      const {data:onOrder,error}=await _sb.from("license_plates").select("*").eq("order_id",id);
+      if(error) throw new Error(error.message);
+      const sent=(onOrder||[]).filter(lpBlocksOrderDelete);
+      if(sent.length) throw new Error(orderDeleteBlockedMsg(id,sent));
+      for(const lp of onOrder||[]){
+        // Save the returned picks before deleting, so a retry after an error can't return them twice.
+        if((lp.items||[]).some(it=>(it.picked||0)>0)){
+          const items=await releasePicks(lp.id,lp.items);
+          await dbRun(_sb.from("license_plates").update({status:"Cancelled",items}).eq("id",lp.id));
+        }
+        await dbRun(_sb.from("license_plates").delete().eq("id",lp.id));
+        await logAudit("lp_delete","license_plate",lp.id,{order_id:id,why:"order deleted",before:lp});
+      }
+      await dbRun(_sb.from("orders").delete().eq("id",id));
+      await logAudit("order_delete","order",id,{before:orders.find(o=>o.id===id)||null,license_plates:(onOrder||[]).map(l=>l.id)});
+    } finally { await fetchAll(); }
   }
   async function addOrderLine(f){
     await dbRun(_sb.from("order_lines").insert({order_id:f.order_id,vessel_model_id:f.vessel_model_id,units:+f.units||1,paint_start_date:f.paint_start_date||null,ship_date:f.ship_date||null,status:f.status||"PO Signed",notes:f.notes||null}));
@@ -3766,6 +3783,9 @@ function CreateLpModal({ parts, customers, packingSlipTypes, actions, onClose })
 const LP_STATUSES=["Open","Picking","Sent to Fabricator","Received","Received with issues","Shipped","Delivered","Cancelled"];
 const lpStatusColor=s=>({Open:"gray",Picking:"amber","Sent to Fabricator":"blue",Received:"green","Received with issues":"red",Shipped:"navy",Delivered:"green",Cancelled:"red"}[s]||"gray");
 const lpIsPrep=s=>s==="Open"||s==="Picking";          // still being picked at TGO: editable, pickable
+// Deleting an order deletes its license plates too, but only ones that never left TGO.
+const lpBlocksOrderDelete=lp=>!lpIsPrep(lp.status)&&lp.status!=="Cancelled";
+const orderDeleteBlockedMsg=(orderId,sent)=>`${orderId} can't be deleted because ${sent.map(l=>`${l.id} is ${l.status}`).join(", ")}. That is a shipping record. Set the order status to Closed or Cancelled instead.`;
 const lpAtFabricator=s=>s==="Sent to Fabricator"||s==="Received"||s==="Received with issues";
 
 // ─── License plate print (packing list) ──────────────────────────────────────
@@ -5232,6 +5252,15 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
     if(typeChanged&&oldTypeLines>0&&!window.confirm(`This order has ${oldTypeLines} ${isMaint?"purchase order":"vessel"} line(s). After changing it to ${typeLabel(f.order_type)} they are hidden on this order${isMaint?" but still count as demand in Replenishment":""}. Change the type anyway?`)) return;
     run(()=>actions.updateOrder(order.id,{order_type:f.order_type,customer_id:f.customer_id||null,quote_number:f.quote_number||null,po_number:f.po_number||null,project_name:f.project_name||null,notes:f.notes||null,status:f.status}));
   }
+  function deleteThisOrder(){
+    const mine=(lps||[]).filter(l=>l.order_id===order.id);
+    const sent=mine.filter(lpBlocksOrderDelete);
+    if(sent.length){ window.alert(orderDeleteBlockedMsg(order.id,sent)); return; }
+    const picked=mine.some(l=>(l.items||[]).some(i=>(i.picked||0)>0&&isWarehouseLine(i)));
+    const lpText=mine.length?`\n\nThis also deletes ${mine.map(l=>l.id).join(", ")}.${picked?" Everything picked goes back to inventory.":""}`:"";
+    if(!window.confirm(`Delete order ${order.id} and all its lines?${lpText}\n\nThis can't be undone.`)) return;
+    run(async()=>{ await actions.deleteOrder(order.id); onClose(); });
+  }
   return <Modal title={order.id} onClose={onClose}>
     <div style={{display:"grid",gap:14}}>
       <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
@@ -5258,7 +5287,7 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
         <Input label="Notes" value={f.notes} onChange={set("notes")}/>
         <Sel label="Order status" value={f.status} onChange={set("status")}><option>Open</option><option>Closed</option><option>Cancelled</option></Sel>
         <div style={{display:"flex",justifyContent:"space-between",gap:8}}>
-          <Btn variant="danger" disabled={busy} onClick={()=>{if(window.confirm(`Delete order ${order.id} and all its lines?`))run(async()=>{await actions.deleteOrder(order.id);onClose();});}}>Delete order</Btn>
+          <Btn variant="danger" disabled={busy} onClick={deleteThisOrder}>Delete order</Btn>
           <Btn disabled={!dirty||busy} onClick={saveDetails}>{busy?"Saving…":dirty?"Save order details":"✓ Details saved"}</Btn>
         </div>
         <div style={{fontSize:11,color:C.textLight,textAlign:"right"}}>This button saves the fields above. {isMaint?"Purchase order lines":"Vessel lines"} below save as soon as you add or change them.</div>
