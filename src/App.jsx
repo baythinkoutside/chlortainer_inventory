@@ -638,8 +638,8 @@ function useData() {
     return {id,lines:items.length,direct:items.filter(i=>i.source==="direct").length,fromFab:items.filter(i=>i.source==="fabricator").length,skipped,fromPacking};
   }
   // ── Import a QuickBooks sales order / packing slip PDF ─────────────────────
-  // One pass: customer (existing or new) → maintenance order with ship-to → original PDF saved →
-  // packing list (slip order) → optional order-demand lines → optional LP. Steps run in order; if one fails
+  // One pass: customer (existing or new) → order with ship-to → original PDFs saved →
+  // one packing list per PDF (slip order) → optional order-demand lines → optional LP. Steps run in order; if one fails
   // the error names what was already saved so nothing is silently half-done.
   async function importSalesOrder(d){
     const done=[];
@@ -661,17 +661,20 @@ function useData() {
         ship_to_name:st.name||null,ship_to_attn:st.attn||null,ship_to_address:st.address||null,ship_to_city:st.city||null,ship_to_state:st.state||null,ship_to_zip:st.zip||null,ship_to_phone:st.phone||null,
         ship_date:d.shipDate||null,part_numbering:d.scheme,ship_to_customer_id:shipC.id}));
       done.push(`order ${id}`);
-      let pdfSaved=false;
-      if(d.file){
-        const path=`${id}/${d.file.name.replace(/[^\w.\- ]+/g,"_")}`;
-        const {error}=await _sb.storage.from("sales-orders").upload(path,d.file,{contentType:"application/pdf",upsert:true});
-        if(!error){ await dbRun(_sb.from("orders").update({source_pdf_path:path}).eq("id",id)); pdfSaved=true; }
+      // Every PDF is kept in the order's folder; source_pdf_path points at the first one.
+      let firstPath=null; const notSaved=[];
+      for(const L of d.lists){
+        const path=`${id}/${L.file.name.replace(/[^\w.\- ]+/g,"_")}`;
+        const {error}=await _sb.storage.from("sales-orders").upload(path,L.file,{contentType:"application/pdf",upsert:true});
+        if(error) notSaved.push(L.file.name); else if(!firstPath) firstPath=path;
       }
-      const rows=d.lines.map((l,i)=>({order_id:id,list_type:d.listType,line_no:i+1,part_id:l.partId,qty:+l.qty,printed_no:l.no||null,printed_desc:l.desc||null,slip_date:d.slipDate||null,source_file:d.file?.name||null}));
+      if(firstPath) await dbRun(_sb.from("orders").update({source_pdf_path:firstPath}).eq("id",id));
+      const pdfSaved=notSaved.length===0;
+      const rows=d.lists.flatMap(L=>L.lines.map((l,i)=>({order_id:id,list_type:L.listType,line_no:i+1,part_id:l.partId,qty:+l.qty,printed_no:l.no||null,printed_desc:l.desc||null,slip_date:L.slipDate||null,source_file:L.file.name})));
       await dbRun(_sb.from("order_packing_lines").insert(rows));
       done.push(`${rows.length} packing-list lines`);
       if(d.addDemand&&orderType==="maintenance"){
-        await dbRun(_sb.from("maintenance_order_lines").insert(d.lines.map(l=>({order_id:id,line_type:"part",part_id:l.partId,qty:+l.qty,needed_by:d.shipDate||null,notes:`From sales order ${d.quote||""} line ${l.no}`.trim()}))));
+        await dbRun(_sb.from("maintenance_order_lines").insert(d.lists.flatMap(L=>L.lines).map(l=>({order_id:id,line_type:"part",part_id:l.partId,qty:+l.qty,needed_by:d.shipDate||null,notes:`From sales order ${d.quote||""} line ${l.no}`.trim()}))));
         done.push("order-demand lines");
       }
       let lpId=null;
@@ -682,9 +685,9 @@ function useData() {
           done.push(`license plate ${lpId}`);
         }
       }
-      await logAudit("sales_order_import","order",id,{order_type:orderType,file:d.file?.name,quote:d.quote,po:d.po,part_numbering:d.scheme,lines:rows.length,customer_id:customerId,ship_to_customer_id:shipC.id,license_plate:lpId,pdf_saved:pdfSaved});
+      await logAudit("sales_order_import","order",id,{order_type:orderType,file:d.lists.map(L=>L.file.name).join(", "),packing_lists:d.lists.map(L=>L.listType),quote:d.quote,po:d.po,part_numbering:d.scheme,lines:rows.length,customer_id:customerId,ship_to_customer_id:shipC.id,license_plate:lpId,pdf_saved:pdfSaved});
       await fetchAll();
-      return {orderId:id,lpId,pdfSaved};
+      return {orderId:id,lpId,pdfSaved,notSaved};
     }catch(e){
       await fetchAll().catch(()=>{});
       throw new Error((e.message||String(e))+(done.length?`\n\nAlready saved: ${done.join(", ")}.`:""));
@@ -698,6 +701,12 @@ function useData() {
     setCustomers(prev=>[...prev.filter(c=>c.id!==data.id),data].sort((a,b)=>a.name.localeCompare(b.name)));
     await logAudit(isNew?"customer_add":"customer_reuse","customer",data.id,{name:data.name,source:"sales_order_import"});
     return {customer:data,isNew};
+  }
+  // All the PDFs saved with an order (an import can hold its Loose, Main and Spare lists).
+  async function listSalesOrderPdfs(orderId){
+    const {data,error}=await _sb.storage.from("sales-orders").list(orderId);
+    if(error) throw new Error(error.message);
+    return (data||[]).filter(f=>f.id).map(f=>({name:f.name,path:`${orderId}/${f.name}`}));
   }
   async function getSalesOrderPdfUrl(path){
     const {data,error}=await _sb.storage.from("sales-orders").createSignedUrl(path,600);
@@ -1224,6 +1233,12 @@ function useData() {
     await dbRun(_sb.from("maintenance_order_lines").update(changes).eq("id",line.id));
     await logAudit("maint_line_edit","order",line.order_id,{line_id:line.id,before:Object.fromEntries(Object.keys(changes).map(k=>[k,line[k]])),after:changes}); await fetchAll();
   }
+  // Used when an order becomes Manufacturing: its packing lists carry the demand, so these would count twice.
+  async function removeOpenMaintLines(orderId,lines){
+    if(!lines.length) return;
+    await dbRun(_sb.from("maintenance_order_lines").delete().eq("order_id",orderId).eq("status","Open").in("id",lines.map(l=>l.id)));
+    await logAudit("maint_line_delete","order",orderId,{why:"order changed to Manufacturing",count:lines.length,before:lines}); await fetchAll();
+  }
   async function deleteMaintLine(line){
     await dbRun(_sb.from("maintenance_order_lines").delete().eq("id",line.id));
     await logAudit("maint_line_delete","order",line.order_id,{line_id:line.id}); await fetchAll();
@@ -1327,7 +1342,7 @@ function useData() {
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
     loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,setShipsDirect,setStockedAt,setFabStock,moveFabStock,allFabricators:fabricators,movePart,movePartsBulk,recordBinLabelPrint,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,updatePartDescription,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
       saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,assemblyLinesFor:(id)=>asmLines.filter(l=>l.assembly_part_id===id),updateListType,
-      createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
+      createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,listSalesOrderPdfs,removeOpenMaintLines,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,substitutePart,queueItemLabels,updateLabelQueue,removeLabelQueue}};
 }
 
@@ -5040,6 +5055,8 @@ function MaintenanceLines({ order, lines, parts, maintKits, kitLines, actions })
   </div>;
 }
 
+// Loose and Main lists only come with vessel jobs. Spare Parts can be a vessel job or a customer's own order.
+const isVesselList=t=>/^(loose|main) parts$/i.test((t||"").trim());
 async function readSlipPdf(file){
   const pdfjs=await import("pdfjs-dist");
   pdfjs.GlobalWorkerOptions.workerSrc=(await import("pdfjs-dist/build/pdf.worker.min.mjs?url")).default;
@@ -5102,7 +5119,8 @@ function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actio
       if(had&&!window.confirm(`"${s.listType}" is already loaded for this order. Replace it with ${s.file}?`)) continue;
       await actions.savePackingList(order.id,s.listType,s.lines.filter(l=>l.include),{slipDate:(()=>{const m=(s.slipDate||"").match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/);return m?`${m[3]}-${m[1].padStart(2,"0")}-${m[2].padStart(2,"0")}`:null;})(),file:s.file});
     }
-    setMsg({ok:true,text:`Loaded ${goodSlips.length} packing list${goodSlips.length>1?"s":""}.`}); setSlips(null);
+    const vesselOnMaint=order.order_type==="maintenance"&&goodSlips.some(s=>isVesselList(s.listType));
+    setMsg({ok:true,text:`Loaded ${goodSlips.length} packing list${goodSlips.length>1?"s":""}. If this order already has a license plate, open it and tap Update from order.${vesselOnMaint?" This order is set to Maintenance; if it's a vessel job, change Order type to Manufacturing.":""}`}); setSlips(null);
   }
   const sel={fontSize:12,padding:"4px 6px",border:`1px solid ${C.border}`,borderRadius:4,maxWidth:"100%"};
   return <div style={{border:`1.5px solid ${C.border}`,borderRadius:8,padding:12,background:C.white}}>
@@ -5265,6 +5283,17 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
   const typeChanged=f.order_type!==(order.order_type||"manufacturing");
   const oldTypeLines=isMaint?maintLines.filter(l=>l.order_id===order.id).length:orderLines.filter(l=>l.order_id===order.id).length;
   const typeLabel=t=>t==="maintenance"?"Maintenance":"Manufacturing";
+  // Maintenance → Manufacturing: the old part lines would keep counting as demand on top of the packing lists.
+  const openMaint=maintLines.filter(l=>l.order_id===order.id&&l.status==="Open");
+  const toMfg=typeChanged&&isMaint&&openMaint.length>0;
+  const hasPacking=(packingLines||[]).some(l=>l.order_id===order.id);
+  const [removeOldPick,setRemoveOld]=useState(null);
+  const removeOld=removeOldPick??hasPacking;
+  // Saved PDFs. Falls back to the one stored on the order if the folder can't be listed.
+  const [pdfs,setPdfs]=useState([]);
+  useEffect(()=>{ let on=true; setPdfs([]); if(order.source_pdf_path) actions.listSalesOrderPdfs(order.id).then(v=>{ if(on) setPdfs(v); }).catch(()=>{}); return()=>{on=false;}; },[order.id,order.source_pdf_path]);
+  const pdfList=pdfs.length?pdfs:(order.source_pdf_path?[{name:"",path:order.source_pdf_path}]:[]);
+  const pdfLabel=n=>pdfList.length>1?(packingSlipTypes||[]).map(t=>t.name).find(t=>n.toLowerCase().includes(t.toLowerCase()))||n:"Sales order PDF";
   const [subOpen,setSubOpen]=useState(false);
   const [subMsg,setSubMsg]=useState("");
   const subChoices=[...new Set([
@@ -5274,8 +5303,10 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
   ].filter(Boolean))].sort();
   function saveDetails(){
     if(!shipDateOk(f.ship_date)){ window.alert("Check the year on the ship date."); return; }
-    if(typeChanged&&oldTypeLines>0&&!window.confirm(`This order has ${oldTypeLines} ${isMaint?"purchase order":"vessel"} line(s). After changing it to ${typeLabel(f.order_type)} they are hidden on this order${isMaint?" but still count as demand in Replenishment":""}. Change the type anyway?`)) return;
-    run(()=>actions.updateOrder(order.id,{order_type:f.order_type,customer_id:f.customer_id||null,quote_number:f.quote_number||null,po_number:f.po_number||null,project_name:f.project_name||null,notes:f.notes||null,status:f.status,ship_date:f.ship_date||null}));
+    if(typeChanged&&!isMaint&&oldTypeLines>0&&!window.confirm(`This order has ${oldTypeLines} vessel line(s). After changing it to ${typeLabel(f.order_type)} they are hidden on this order. Change the type anyway?`)) return;
+    const drop=toMfg&&removeOld?openMaint:[];
+    run(async()=>{ await actions.updateOrder(order.id,{order_type:f.order_type,customer_id:f.customer_id||null,quote_number:f.quote_number||null,po_number:f.po_number||null,project_name:f.project_name||null,notes:f.notes||null,status:f.status,ship_date:f.ship_date||null});
+      if(drop.length) await actions.removeOpenMaintLines(order.id,drop); });
   }
   function deleteThisOrder(){
     const mine=(lps||[]).filter(l=>l.order_id===order.id);
@@ -5292,7 +5323,7 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
         <Badge color={isMaint?"navy":"blue"}>{isMaint?"Maintenance PO":"Manufacturing"}</Badge>
         <span style={{fontSize:11,color:C.textLight}}>Created {fmtDate((order.created_at||"").slice(0,10))}</span>
         {order.part_numbering==="old"&&<Badge color="amber">PDF used old part numbers</Badge>}
-        {order.source_pdf_path&&<button onClick={()=>run(async()=>{const u=await actions.getSalesOrderPdfUrl(order.source_pdf_path);window.open(u,"_blank","noopener");})} style={{border:`1px solid ${C.navy}`,background:C.white,color:C.navy,borderRadius:5,padding:"3px 10px",fontSize:12,fontWeight:700,cursor:"pointer"}}>📄 Sales order PDF</button>}
+        {pdfList.map(d=><button key={d.path} title={d.name} onClick={()=>run(async()=>{const u=await actions.getSalesOrderPdfUrl(d.path);window.open(u,"_blank","noopener");})} style={{border:`1px solid ${C.navy}`,background:C.white,color:C.navy,borderRadius:5,padding:"3px 10px",fontSize:12,fontWeight:700,cursor:"pointer"}}>📄 {pdfLabel(d.name)}</button>)}
       </div>
       {(order.ship_to_name||order.ship_to_address)&&<div style={{fontSize:12,color:C.textMid,background:C.offWhite,borderRadius:8,padding:"8px 12px"}}>
         <b style={{color:C.navy}}>Ship to:</b> {[order.ship_to_name,order.ship_to_attn&&`Attn: ${order.ship_to_attn}`,order.ship_to_address,[order.ship_to_city,[order.ship_to_state,order.ship_to_zip].filter(Boolean).join(" ")].filter(Boolean).join(", "),order.ship_to_phone].filter(Boolean).join(" · ")}
@@ -5303,6 +5334,12 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
           <option value="manufacturing">Manufacturing — vessel build (control lists)</option>
           <option value="maintenance">Maintenance — customer purchase order (parts / kits)</option>
         </Sel>
+        {toMfg&&<label style={{display:"flex",gap:8,alignItems:"flex-start",background:C.warnBg,border:`1.5px solid ${C.warnBdr}`,borderRadius:8,padding:"10px 12px",fontSize:13,color:C.warnText}}>
+          <input type="checkbox" checked={removeOld} onChange={e=>setRemoveOld(e.target.checked)} style={{marginTop:3}}/>
+          <span><b>Remove the {openMaint.length} maintenance line{openMaint.length!==1?"s":""} when I save.</b> {hasPacking
+            ? "Replenishment takes a manufacturing order's parts from its packing lists, so leaving these would count them twice."
+            : "No packing list is loaded yet, so load one before removing these. If you keep them they are hidden, but still count as demand."}</span>
+        </label>}
         <Sel label="Customer" value={f.customer_id} onChange={set("customer_id")}><option value="">Select customer…</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</Sel>
         <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:10}}>
           <Input label="Quote number" value={f.quote_number} onChange={set("quote_number")}/>
@@ -5414,40 +5451,52 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
   const [busy,run]=useRun();
   const [useOld,setUseOld]=useState(true);
   const [savedDefault,setSavedDefault]=useState(true);
-  const [file,setFile]=useState(null);
   const [reading,setReading]=useState(false);
   const [err,setErr]=useState("");
-  const [doc,setDoc]=useState(null);          // parsed header
-  const [lines,setLines]=useState([]);
+  // One entry per PDF: {key, file, r (parsed), listType, lines}. The first one fills the customer and order boxes.
+  const [docs,setDocs]=useState([]);
+  const doc=docs[0]?.r||null;
   const blankPick={mode:"new",id:"",form:addrToForm(null)};
   const [sold,setSold]=useState(blankPick);
   const [ship,setShip]=useState(blankPick);
-  const [hdr,setHdr]=useState({orderType:"maintenance",quote:"",po:"",projectName:"",shipDate:"",listType:"",notes:""});
+  const [hdr,setHdr]=useState({orderType:"",quote:"",po:"",projectName:"",shipDate:"",notes:""});
   const [opts,setOpts]=useState({createLp:true,addDemand:true});
   useEffect(()=>{ let on=true; actions.getAppSetting(SO_OLD_KEY).then(v=>{ if(on&&v!=null){ setUseOld(!!v); setSavedDefault(!!v); } }).catch(()=>{}); return()=>{on=false;}; },[]);
+  const listNames=packingSlipTypes.map(t=>t.name);
   const scheme=useOld?"old":"new";
-  useEffect(()=>{ if(doc) setLines(prev=>matchSoLines(doc.lines,parts,scheme,prev)); },[scheme]);   // re-match when the box changes; manual picks are kept
+  useEffect(()=>{ setDocs(ds=>ds.map(d=>({...d,lines:matchSoLines(d.r.lines,parts,scheme,d.lines)}))); },[scheme]);   // re-match when the box changes; manual picks are kept
 
-  async function onFile(e){
-    const f=(e.target.files||[])[0]; e.target.value=""; if(!f) return;
-    setReading(true); setErr(""); setDoc(null);
-    try{
-      const r=await readSlipPdf(f);
-      if(r.error){ setErr(r.error); return; }
-      setFile(f); setDoc(r);
-      setLines(matchSoLines(r.lines,parts,scheme,null));
-      const listNames=packingSlipTypes.map(t=>t.name);
-      setHdr(h=>({orderType:h.orderType,quote:r.quote||"",po:r.po||"",projectName:projectFromFileName(f.name,r.quote),shipDate:toIsoDate(r.shipDate||r.slipDate),
-        listType:guessListType(`${r.title} ${f.name.replace(/_/g," ")}`,listNames)||(listNames.includes("Spare Parts")?"Spare Parts":""),notes:""}));
+  async function onFiles(e){
+    const files=[...(e.target.files||[])]; e.target.value=""; if(!files.length) return;
+    setReading(true); setErr("");
+    const errs=[]; const add=[];
+    for(const f of files){
+      if([...docs,...add].some(d=>d.file.name===f.name)){ errs.push(`${f.name} is already in this import.`); continue; }
+      try{
+        const r=await readSlipPdf(f);
+        if(r.error){ errs.push(`${f.name}: ${r.error}`); continue; }
+        add.push({key:`${f.name}|${Date.now()}`,file:f,r,listType:guessListType(`${r.title} ${f.name.replace(/_/g," ")}`,listNames),lines:matchSoLines(r.lines,parts,scheme,null)});
+      }catch(ex){ errs.push(`${f.name}: could not read this file. ${ex.message||ex}`); }
+    }
+    if(add.length&&docs.length===0){
+      const {r}=add[0];
+      // A vessel job's PDFs are often named only "Loose Parts"; that's the list, not the project.
+      const project=add.map(d=>{ const n=projectFromFileName(d.file.name,d.r.quote); return add.length>1||isVesselList(d.listType)?n.replace(/[\s,-]*\b(loose|main|spare) parts\s*$/i,"").trim():n; }).find(Boolean)||"";
+      setHdr(h=>({orderType:h.orderType,quote:r.quote||"",po:r.po||"",projectName:project,shipDate:toIsoDate(r.shipDate||r.slipDate),notes:""}));
       const sf=addrToForm(r.soldTo), tf=addrToForm(r.shipTo||r.soldTo);
       const pick=f=>{ const {exact}=customerMatches(customers,f); return exact?{mode:"existing",id:exact.id,form:f}:{mode:"new",id:"",form:f}; };
       setSold(pick(sf));
       setShip(!r.shipTo||sameCustomer(sf,tf)?{mode:"same",id:"",form:tf}:pick(tf));
-    }catch(ex){ setErr("Could not read this file: "+(ex.message||ex)); }
-    finally{ setReading(false); }
+    }
+    setDocs(ds=>[...ds,...add]); setErr(errs.join("\n")); setReading(false);
   }
-  const updLine=(i,ch)=>setLines(p=>p.map((l,k)=>k===i?{...l,...ch}:l));
-  const inc=lines.filter(l=>l.include);
+  const updDoc=(k,ch)=>setDocs(ds=>ds.map(d=>d.key===k?{...d,...ch}:d));
+  const updLine=(k,i,ch)=>setDocs(ds=>ds.map(d=>d.key===k?{...d,lines:d.lines.map((l,n)=>n===i?{...l,...ch}:l)}:d));
+  const lines=docs.flatMap(d=>d.lines);
+  const incOf=d=>d.lines.filter(l=>l.include);
+  // Loose or Main Parts means a vessel job. Spare Parts alone could be either, so the person chooses.
+  const hasVesselList=docs.some(d=>isVesselList(d.listType));
+  const orderType=hdr.orderType||(hasVesselList?"manufacturing":"");
   const otherHits=lines.filter(l=>l.hit==="other").length, primaryHits=lines.filter(l=>l.hit==="primary").length;
   const schemeLooksWrong=doc&&otherHits>0&&otherHits>=primaryHits;
   const dupOrder=hdr.quote&&orders.find(o=>o.quote_number===hdr.quote);
@@ -5457,10 +5506,23 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
       if(v.mode==="existing"&&!v.id) problems.push(`${lbl}: choose the customer, or switch to New customer.`);
       if(v.mode==="new"&&!v.form.name.trim()) problems.push(`${lbl}: new customer needs a name.`);
     });
-    if(!hdr.listType) problems.push("Choose the packing list type.");
-    if(inc.length===0) problems.push("No lines selected.");
-    inc.forEach(l=>{ if(!l.partId) problems.push(`${l.no} needs a part.`); if(!(+l.qty>0)) problems.push(`${l.no} needs a quantity above 0.`); });
+    if(!orderType) problems.push("Choose the order type: Manufacturing or Maintenance.");
+    docs.forEach((d,n)=>{
+      const nm=docs.length>1?`${d.listType||d.file.name}: `:"";
+      if(!d.listType) problems.push(`${nm}choose the packing list type.`);
+      else if(docs.findIndex(x=>x.listType===d.listType)!==n) problems.push(`${d.file.name}: another PDF here is also "${d.listType}". Change its type or remove it.`);
+      if(incOf(d).length===0) problems.push(`${nm}no lines selected.`);
+      incOf(d).forEach(l=>{ if(!l.partId) problems.push(`${nm}${l.no} needs a part.`); if(!(+l.qty>0)) problems.push(`${nm}${l.no} needs a quantity above 0.`); });
+    });
   }
+  // PDFs that may belong to a different order than the first one
+  const mixed=docs.slice(1).flatMap(d=>{
+    const w=[];
+    if((d.r.quote||"")!==(doc.quote||"")) w.push(`quote ${d.r.quote||"(none)"}, not ${doc.quote||"(none)"}`);
+    if((d.r.po||"")!==(doc.po||"")) w.push(`P.O. ${d.r.po||"(none)"}, not ${doc.po||"(none)"}`);
+    if(d.r.soldTo&&doc.soldTo&&!sameCustomer(addrToForm(d.r.soldTo),addrToForm(doc.soldTo))) w.push(`customer ${d.r.soldTo.name}`);
+    return w.length?[`${d.file.name} shows ${w.join("; ")}.`]:[];
+  });
   // Address printed on this order's paperwork (kept on the order even if the customer record changes later)
   function shipSnapshot(){
     const f=ship.mode==="same"?sold.form:ship.form;
@@ -5468,14 +5530,15 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
     return {name:f.name||c.name,attn:f.contact||c.contact,address:f.address_line1||c.address_line1,city:f.city||c.city,state:f.state||c.state,zip:f.zip||c.zip,phone:f.phone||c.phone};
   }
   async function save(){
-    const r=await actions.importSalesOrder({file,scheme,quote:hdr.quote.trim(),po:hdr.po.trim(),projectName:hdr.projectName.trim(),notes:hdr.notes.trim(),
-      shipDate:hdr.shipDate||null,slipDate:toIsoDate(doc.slipDate)||null,listType:hdr.listType,
+    const r=await actions.importSalesOrder({scheme,quote:hdr.quote.trim(),po:hdr.po.trim(),projectName:hdr.projectName.trim(),notes:hdr.notes.trim(),
+      shipDate:hdr.shipDate||null,
+      lists:[...docs].sort((a,b)=>listNames.indexOf(a.listType)-listNames.indexOf(b.listType)).map(d=>({file:d.file,listType:d.listType,slipDate:toIsoDate(d.r.slipDate)||null,lines:incOf(d)})),
       soldTo:sold.mode==="existing"?{id:sold.id}:{form:{...sold.form,name:sold.form.name.trim()}},
       shipToSameAsSold:ship.mode==="same",
       shipToCustomer:ship.mode==="existing"?{id:ship.id}:{form:{...ship.form,name:ship.form.name.trim()}},
       shipTo:shipSnapshot(),
-      lines:inc,createLp:opts.createLp,addDemand:hdr.orderType==="maintenance"&&opts.addDemand,orderType:hdr.orderType});
-    if(!r.pdfSaved) alert("The order was created, but the PDF could not be saved with it. You can still use the order.");
+      createLp:opts.createLp,addDemand:orderType==="maintenance"&&opts.addDemand,orderType});
+    if(!r.pdfSaved) alert(`The order was created, but this PDF could not be saved with it: ${r.notSaved.join(", ")}. You can still use the order.`);
     onCreated(r.orderId);
   }
   const sel={fontSize:12,padding:"4px 6px",border:`1px solid ${C.border}`,borderRadius:4,maxWidth:"100%"};
@@ -5500,36 +5563,44 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
       {oldBox}
       <div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
         <label style={{display:"inline-block",padding:"8px 16px",borderRadius:6,background:C.navy,color:"#fff",fontSize:13,fontWeight:700,cursor:reading?"wait":"pointer"}}>
-          {reading?"Reading…":doc?"Choose a different PDF":"Choose sales order PDF"}<input type="file" accept="application/pdf,.pdf" disabled={reading} onChange={onFile} style={{display:"none"}}/>
+          {reading?"Reading…":doc?"+ Add another PDF":"Choose sales order PDF(s)"}<input type="file" accept="application/pdf,.pdf" multiple disabled={reading} onChange={onFiles} style={{display:"none"}}/>
         </label>
-        <span style={{fontSize:12,color:C.textLight}}>{file?file.name:"The QuickBooks sales order or packing slip PDF. Nothing is saved until you press Create."}</span>
+        <span style={{fontSize:12,color:C.textLight}}>{doc?"Add the order's other packing lists here so the license plate is complete.":"For a vessel job, choose its Loose, Main and Spare Parts PDFs together. Nothing is saved until you press Create."}</span>
       </div>
-      {err&&<div style={{background:C.redLight,border:`1px solid ${C.redBorder}`,borderRadius:6,padding:10,fontSize:12,color:C.red}}>{err}</div>}
+      {err&&<div style={{background:C.redLight,border:`1px solid ${C.redBorder}`,borderRadius:6,padding:10,fontSize:12,color:C.red,whiteSpace:"pre-line"}}>{err}</div>}
       {doc&&<>
         {schemeLooksWrong&&<div style={{background:"#FFF3CD",border:`1.5px solid ${C.amber}`,borderRadius:6,padding:10,fontSize:13,fontWeight:700,color:"#7A5A00"}}>
           ⚠ Most items look like {useOld?"NEW":"OLD"} part numbers. Did you mean to {useOld?"uncheck":"check"} "Use old part numbers"?</div>}
-        {dupOrder&&<div style={{fontSize:12,color:C.amber,fontWeight:700}}>⚠ Order {dupOrder.id} already has quote number {hdr.quote}. Creating this makes a second order.</div>}
+        {dupOrder&&<div style={{fontSize:12,color:C.amber,fontWeight:700}}>⚠ Order {dupOrder.id} already has quote number {hdr.quote}. Creating this makes a second order. To add a packing list to it instead, open that order and use Upload slip PDF(s).</div>}
+        {mixed.length>0&&<div style={{background:"#FFF3CD",border:`1.5px solid ${C.amber}`,borderRadius:6,padding:10,fontSize:12,color:"#7A5A00"}}><b>⚠ Check that these PDFs are for the same order.</b> The first PDF is {docs[0].file.name}.{mixed.map((t,i)=><div key={i}>• {t}</div>)}</div>}
 
         <CustomerPick title="Sold To" hint="the customer on the order" customers={customers} value={sold} onChange={setSold}/>
         <CustomerPick title="Ship To" hint="saved as its own customer record and linked to the order" customers={customers} value={ship} onChange={setShip} allowSame/>
 
         <div style={box}>
           <div style={{fontWeight:800,fontSize:13,color:C.navy}}>Order</div>
-          <Sel label="Order type" value={hdr.orderType} onChange={setH("orderType")}>
+          <Sel label="Order type" value={orderType} onChange={setH("orderType")}>
+            {!orderType&&<option value="">Choose…</option>}
             <option value="maintenance">Maintenance — customer purchase order (parts / kits)</option>
             <option value="manufacturing">Manufacturing — vessel build (control lists)</option>
           </Sel>
+          <div style={{fontSize:12,color:!orderType||(orderType==="maintenance"&&hasVesselList)?C.amber:C.textLight,fontWeight:!orderType||(orderType==="maintenance"&&hasVesselList)?700:400}}>
+            {!orderType?"Spare Parts can be either. Choose Manufacturing if it goes with a vessel job, or Maintenance if the customer ordered the parts on their own."
+              :orderType==="maintenance"&&hasVesselList?"⚠ Loose Parts and Main Parts normally belong to a Manufacturing order."
+              :!hdr.orderType?"Set to Manufacturing because this import has Loose or Main Parts.":""}</div>
           <div style={g2}><Input label="Quote number" value={hdr.quote} onChange={setH("quote")}/><Input label="Customer P.O. number" value={hdr.po} onChange={setH("po")}/></div>
           <div style={g2}><Input label="Project name" value={hdr.projectName} onChange={setH("projectName")}/><Input label="Ship date" type="date" value={hdr.shipDate} onChange={setH("shipDate")}/></div>
-          <div style={g2}>
-            <Sel label="Packing list type" value={hdr.listType} onChange={setH("listType")}><option value="">Choose…</option>{packingSlipTypes.map(t=><option key={t.name}>{t.name}</option>)}</Sel>
-            <Input label="Notes" value={hdr.notes} onChange={setH("notes")}/>
-          </div>
+          <Input label="Notes" value={hdr.notes} onChange={setH("notes")}/>
         </div>
 
-        <div style={box}>
+        {docs.map(d=><div key={d.key} style={box}>
+          <div style={{display:"flex",gap:10,alignItems:"end",flexWrap:"wrap"}}>
+            <div style={{flex:"1 1 200px"}}><Sel label="Packing list type" value={d.listType} onChange={e=>updDoc(d.key,{listType:e.target.value})}><option value="">Choose…</option>{packingSlipTypes.map(t=><option key={t.name}>{t.name}</option>)}</Sel></div>
+            <span style={{flex:"2 1 220px",fontSize:12,color:C.textMid,overflowWrap:"anywhere"}}>📄 {d.file.name} · {incOf(d).length} of {d.lines.length} lines</span>
+            {docs.length>1&&<Btn variant="outline" style={{padding:"6px 12px",fontSize:12}} onClick={()=>setDocs(ds=>ds.filter(x=>x.key!==d.key))}>Remove PDF</Btn>}
+          </div>
           <div style={{fontWeight:800,fontSize:13,color:C.navy}}>Items <span style={{fontWeight:400,fontSize:11,color:C.textLight}}>· in PDF order · read as {useOld?"OLD":"NEW"} part numbers · amber lines need a look</span></div>
-          {lines.map((l,i)=>{
+          {d.lines.map((l,i)=>{
             const p=parts.find(x=>x.id===l.partId);
             const cands=l.candidates.map(id=>parts.find(x=>x.id===id)).filter(Boolean);
             const rest=parts.filter(x=>isActive(x)&&!l.candidates.includes(x.id));
@@ -5539,15 +5610,15 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
             if(p&&p.atFab) warn.push(`Fabricator stock; it ships from the fabricator, not picked here.`);
             else if(p&&+l.qty>0&&(p.stock||0)<+l.qty) warn.push(`Short: ${p.stock||0} in stock, need ${l.qty}.`);
             return <div key={l.id} style={{display:"grid",gridTemplateColumns:isPhone?"24px minmax(0,1fr) 60px":"24px minmax(0,1.2fr) 60px minmax(0,1.5fr) 110px",gap:8,alignItems:"start",padding:"6px 4px",borderTop:`1px solid ${C.border}`,background:!l.include?"#f4f4f4":warn.length?"#FFF8E6":"transparent",opacity:l.include?1:.6}}>
-              <input type="checkbox" checked={l.include} onChange={e=>updLine(i,{include:e.target.checked})} style={{marginTop:4}}/>
+              <input type="checkbox" checked={l.include} onChange={e=>updLine(d.key,i,{include:e.target.checked})} style={{marginTop:4}}/>
               <div style={{fontSize:12}}>
                 <b style={{fontFamily:"monospace"}}>{l.no}</b> {l.desc}
                 {p&&<div style={{fontFamily:"monospace",fontSize:11,color:C.navy,fontWeight:700}}>{l.no} → {p.id}</div>}
                 {warn.map((f,k)=><div key={k} style={{color:C.amber,fontWeight:700,fontSize:11}}>⚠ {f}</div>)}
                 {l.notes.map((n,k)=><div key={"n"+k} style={{color:C.textMid,fontSize:11}}>ⓘ {n}</div>)}
               </div>
-              <input type="number" min="0" value={l.qty} onChange={e=>updLine(i,{qty:e.target.value})} style={{...sel,width:56,fontFamily:"monospace"}}/>
-              <select value={l.partId} onChange={e=>updLine(i,{partId:e.target.value,manual:true})} style={{...sel,...(isPhone?{gridColumn:"2 / -1",minHeight:40}:{})}}>
+              <input type="number" min="0" value={l.qty} onChange={e=>updLine(d.key,i,{qty:e.target.value})} style={{...sel,width:56,fontFamily:"monospace"}}/>
+              <select value={l.partId} onChange={e=>updLine(d.key,i,{partId:e.target.value,manual:true})} style={{...sel,...(isPhone?{gridColumn:"2 / -1",minHeight:40}:{})}}>
                 <option value="">Choose part…</option>
                 {cands.length>0&&<optgroup label="Suggested">{cands.map(x=><option key={x.id} value={x.id}>{x.id} · {x.description}</option>)}</optgroup>}
                 <optgroup label="All parts">{rest.map(x=><option key={x.id} value={x.id}>{x.id} · {x.description}</option>)}</optgroup>
@@ -5555,13 +5626,13 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
               {!isPhone&&<div style={{fontSize:11,color:C.textMid}}>{p?<>Stock <b>{p.stock||0}</b><br/>Bin <b>{p.location||"—"}</b></>:""}</div>}
             </div>;
           })}
-        </div>
+        </div>)}
 
         <div style={{display:"grid",gap:6,fontSize:13}}>
           <label><input type="checkbox" checked={opts.createLp} onChange={e=>setOpts(o=>({...o,createLp:e.target.checked}))}/> Create the license plate now (lines in PDF order; pick list sorts by bin)</label>
-          {hdr.orderType==="maintenance"
+          {orderType!=="manufacturing"
             ? <label><input type="checkbox" checked={opts.addDemand} onChange={e=>setOpts(o=>({...o,addDemand:e.target.checked}))}/> Add the lines to order demand (Replenishment)</label>
-            : <span style={{fontSize:12,color:C.textLight}}>These lines go on the order's packing list, and Replenishment counts them as demand from there. Add the order's vessels to set the need-by dates; until then the ship date is used.</span>}
+            : <span style={{fontSize:12,color:C.textLight}}>These lines go on the order's packing lists, and Replenishment counts them as demand from there. Add the order's vessels to set the need-by dates; until then the ship date is used.</span>}
         </div>
         {problems.length>0&&<div style={{fontSize:12,color:C.red}}>{problems.slice(0,6).map((p,i)=><div key={i}>• {p}</div>)}{problems.length>6&&<div>…and {problems.length-6} more</div>}</div>}
         <div style={{display:"flex",justifyContent:"flex-end",gap:8}}>
