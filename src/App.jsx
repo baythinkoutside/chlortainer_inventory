@@ -2126,12 +2126,34 @@ function StockStatusLine({ a, uom="" }){
   if(a.status==="partial") return <div style={{...st,color:C.warnText}}>⚠ Short {a.short} {uom}: {a.avail} free of {a.onHand} on hand{pos?` + ${pos}`:""}{resv}{late}</div>;
   return <div style={{...st,color:C.red}}>✕ Out: need {a.left}, {a.onHand} on hand{resv}{late}</div>;
 }
-// Ship date chip: "Ship Dec 12" / "Ship Dec 3 · past due".
+// One-line ship date: "Ship Dec 12" / "Ship Dec 3 · past due".
 function ShipDateTag({ date }){
   if(!date) return <span style={{color:C.textLight}}>No ship date · ship now</span>;
   const past=date<todayISO();
   return <span style={{color:past?C.red:C.textMid,fontWeight:past?700:400}}>Ship <strong>{fmtShort(date)}</strong>{past?" · past due":""}</span>;
 }
+// The two dates the warehouse works to, shown on order and license plate cards.
+// Pick is the Thursday from thursdayPlan(). Red = late, amber = within 7 days.
+function PickShipDates({ date, picked=false }){
+  const box=(label,value,sub,tone)=>{ const t={red:["#FFF0F2",C.redBorder,C.red],amber:[C.warnBg,C.warnBdr,C.warnText],green:[C.greenBg,C.greenText,C.greenText],plain:[C.offWhite,C.border,C.navy]}[tone];
+    return <div style={{background:t[0],border:`1.5px solid ${t[1]}`,borderRadius:7,padding:"5px 12px",minWidth:112}}>
+      <div style={{fontSize:10,fontWeight:800,letterSpacing:.6,textTransform:"uppercase",color:t[2],opacity:.8}}>{label}</div>
+      <div style={{fontSize:15,fontWeight:800,color:t[2],lineHeight:1.25}}>{value}</div>
+      {sub&&<div style={{fontSize:11,fontWeight:600,color:t[2]}}>{sub}</div>}</div>; };
+  const plan=thursdayPlan(date);
+  if(!plan) return <div data-dates style={{display:"flex"}}>{box("Ship","No date set","Set it on the order","amber")}</div>;
+  const days=d=>Math.round((new Date(d+"T00:00:00Z")-new Date(todayISO()+"T00:00:00Z"))/86400000);
+  const when=n=>n<0?`${-n} day${n===-1?"":"s"} late`:n===0?"Today":n===1?"Tomorrow":`In ${n} days`;
+  const tone=n=>n<0?"red":n<=7?"amber":"plain";
+  const f=d=>new Date(d+"T00:00:00").toLocaleDateString(undefined,{weekday:"short",month:"short",day:"numeric",...(d.slice(0,4)!==todayISO().slice(0,4)&&Math.abs(days(d))>300?{year:"numeric"}:{})});
+  const np=days(plan.select), ns=days(date);
+  return <div data-dates style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+    {picked?box("Pick","✓ Picked","","green"):box("Pick",f(plan.select),when(np),tone(np))}
+    {box("Ship",f(date),when(ns),tone(ns))}
+  </div>;
+}
+// Soonest ship date first; no date goes last.
+const byShipDate=(a,b)=>String(a||"9999").localeCompare(String(b||"9999"));
 // Card / header summary.
 function StockSummary({ summary, compact=false }){
   const s=summary; const open=s.lines-s.picked;
@@ -3722,6 +3744,7 @@ function InventoryTab({ parts:allParts, suppliers, replen, onOpenReplenishment, 
 
 // ─── License Plates Tab ───────────────────────────────────────────────────────
 function LicensePlatesTab({ fabricators, lps, supply, parts, customers, packingSlipTypes, mfgBarcodes, actions, focus, onFocusDone, onOpenOrder }) {
+  const isPhone=useIsPhone();
   const [showCreate,setShowCreate]=useState(false);
   const [viewLp,setViewLp]=useState(null);
   const [pickId,setPickId]=useState(null);
@@ -3748,6 +3771,9 @@ function LicensePlatesTab({ fabricators, lps, supply, parts, customers, packingS
       fabricators?.find(f=>f.id===lp.fabricator_id)?.name,...(lp.items||[]).map(i=>i.partId)].filter(Boolean).join(" ").toLowerCase();
     return hay.includes(q);
   });
+  // Plates still to pick come first, soonest ship date on top. The rest keep their order.
+  const shipOf=lp=>(supply?.orders||[]).find(o=>o.id===lp.order_id)?.ship_date;
+  shown.sort((a,b)=>(lpIsPrep(b.status)-lpIsPrep(a.status))||(lpIsPrep(a.status)?byShipDate(shipOf(a),shipOf(b)):0));
   const chip=(k,label)=><button key={k} onClick={()=>setStatusFilter(k)} style={{border:`1.5px solid ${statusFilter===k?C.navy:C.border}`,background:statusFilter===k?C.navy:C.white,color:statusFilter===k?"#fff":C.navy,
     borderRadius:16,padding:"6px 12px",fontSize:12,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>{label} <span style={{opacity:.7}}>{counts[k]}</span></button>;
   return <div>
@@ -3786,13 +3812,14 @@ function LicensePlatesTab({ fabricators, lps, supply, parts, customers, packingS
                 {created&&<span>Created {fmtDate(created)}</span>}
                 {lp.quote_number&&<span>Quote <strong>{lp.quote_number}</strong></span>}
                 {lp.po_number&&<span>PO <strong>{lp.po_number}</strong></span>}
-                {avl&&<ShipDateTag date={avl.shipDate}/>}
                 <span>{(lp.items||[]).length} line{(lp.items||[]).length!==1?"s":""}</span>
               </div>
             </div>
+            {avl&&lp.order_id&&!isPhone&&<PickShipDates date={avl.shipDate} picked={done}/>}
             {outbound&&lpIsPrep(lp.status)&&pr.qty>0&&<button onClick={e=>{e.stopPropagation();setPickId(lp.id);}}
               style={{flexShrink:0,minHeight:44,minWidth:72,borderRadius:8,border:"none",background:done?C.greenText:C.navy,color:"#fff",fontWeight:800,fontSize:13,cursor:"pointer"}}>{done?"✓ Picked":"▶ Pick"}</button>}
           </div>
+          {avl&&lp.order_id&&isPhone&&<PickShipDates date={avl.shipDate} picked={done}/>}
           {outbound&&pr.qty>0&&<div>
             <div style={{display:"flex",justifyContent:"space-between",fontSize:11,color:C.textMid,marginBottom:3,gap:8,flexWrap:"wrap"}}>
               <span><b style={{color:done?C.greenText:C.navy}}>{pr.picked} of {pr.qty}</b> picked</span>
@@ -6032,6 +6059,9 @@ function OrdersTab({ packingLines, packingSlipTypes, lps, orders, orderLines, ma
   const custName=(id)=>customers.find(c=>c.id===id)?.name||"";
   const shown=orders.filter(o=>(typeFilter==="all"||(o.order_type||"manufacturing")===typeFilter)
     && `${o.id} ${o.quote_number||""} ${o.po_number||""} ${o.project_name||""} ${custName(o.customer_id)}`.toLowerCase().includes(search.toLowerCase()));
+  // Open orders first, soonest ship date on top. Closed and cancelled ones keep their order below.
+  const isOpen=o=>(o.status||"Open")==="Open";
+  shown.sort((a,b)=>(isOpen(b)-isOpen(a))||(isOpen(a)?byShipDate(a.ship_date,b.ship_date):0));
   const open=orders.find(o=>o.id===openId);
   return <div>
     <div style={{display:"flex",gap:10,marginBottom:14,flexWrap:"wrap",alignItems:"center"}}>
@@ -6047,6 +6077,9 @@ function OrdersTab({ packingLines, packingSlipTypes, lps, orders, orderLines, ma
         const isMaint=(o.order_type||"manufacturing")==="maintenance";
         const vl=orderLines.filter(l=>l.order_id===o.id); const ml=maintLines.filter(l=>l.order_id===o.id);
         const byStatus={}; vl.forEach(l=>{byStatus[l.status]=(byStatus[l.status]||0)+1;});
+        const plates=lps.filter(l=>l.order_id===o.id&&l.status!=="Cancelled"&&(l.type||"Outbound")==="Outbound"), prep=plates.filter(l=>lpIsPrep(l.status));
+        const left=plates.length>0&&prep.length===0;      // every plate has gone out, so there is nothing left to pick or ship from here
+        const picked=prep.length>0&&prep.every(l=>{const pr=lpPickProgress(l.items);return pr.qty>0&&pr.picked>=pr.qty;});
         return <div key={o.id} onClick={()=>setOpenId(o.id)} style={{background:C.white,border:`1.5px solid ${C.border}`,borderRadius:7,padding:"14px 18px",cursor:"pointer"}}
           onMouseEnter={e=>{e.currentTarget.style.borderColor=C.amber;}} onMouseLeave={e=>{e.currentTarget.style.borderColor=C.border;}}>
           <div style={{display:"flex",justifyContent:"space-between",gap:8,flexWrap:"wrap"}}>
@@ -6060,6 +6093,7 @@ function OrdersTab({ packingLines, packingSlipTypes, lps, orders, orderLines, ma
               <div style={{fontSize:11,color:C.textLight,marginTop:2,display:"flex",gap:12,flexWrap:"wrap"}}>
                 {o.quote_number&&<span>Quote: <strong>{o.quote_number}</strong></span>}{o.po_number&&<span>PO: <strong>{o.po_number}</strong></span>}
               </div>
+              {isOpen(o)&&!left&&<div style={{marginTop:8}}><PickShipDates date={o.ship_date} picked={picked}/></div>}
             </div>
             <div style={{display:"flex",gap:6,flexWrap:"wrap",alignItems:"flex-start",justifyContent:"flex-end"}}>
               {isMaint
