@@ -571,8 +571,11 @@ function useData() {
   }
   async function deletePackingList(orderId, listType){
     await dbRun(_sb.from("order_packing_lines").delete().eq("order_id",orderId).eq("list_type",listType));
-    await logAudit("packing_list_delete","order",orderId,{list_type:listType});
-    await fetchAll();
+    // Its PDF goes too, unless another list on the order came from the same file.
+    const src=packingLines.find(l=>l.order_id===orderId&&l.list_type===listType)?.source_file||null;
+    const shared=src&&packingLines.some(l=>l.order_id===orderId&&l.list_type!==listType&&l.source_file===src);
+    await logAudit("packing_list_delete","order",orderId,{list_type:listType,file:src});
+    try{ if(src&&!shared) await deleteOrderPdfs(orderId,[orderPdfPath(orderId,src)]); } finally { await fetchAll(); }
   }
   // ── Build a shipment LP from an order: its packing slips, or a maintenance order's part/kit lines ──
   // Vessels on a manufacturing order never add parts: with no packing slip loaded there is nothing to build.
@@ -700,6 +703,14 @@ function useData() {
     setCustomers(prev=>[...prev.filter(c=>c.id!==data.id),data].sort((a,b)=>a.name.localeCompare(b.name)));
     await logAudit(isNew?"customer_add":"customer_reuse","customer",data.id,{name:data.name,source:"sales_order_import"});
     return {customer:data,isNew};
+  }
+  // Removes saved PDFs from storage, and clears the order's link if it pointed at one of them.
+  async function deleteOrderPdfs(orderId,paths){
+    if(!paths.length) return;
+    const {error}=await _sb.storage.from("sales-orders").remove(paths);
+    if(error) throw new Error("The PDF could not be deleted: "+error.message);
+    if(paths.includes(orders.find(o=>o.id===orderId)?.source_pdf_path)) await dbRun(_sb.from("orders").update({source_pdf_path:null}).eq("id",orderId));
+    await logAudit("order_pdf_delete","order",orderId,{files:paths.map(x=>x.split("/").pop())});
   }
   async function uploadOrderPdf(orderId,file){
     const {error}=await _sb.storage.from("sales-orders").upload(orderPdfPath(orderId,file.name),file,{contentType:"application/pdf",upsert:true});
@@ -1213,7 +1224,9 @@ function useData() {
         await dbRun(_sb.from("license_plates").delete().eq("id",lp.id));
         await logAudit("lp_delete","license_plate",lp.id,{order_id:id,why:"order deleted",before:lp});
       }
+      const pdfs=await listSalesOrderPdfs(id).catch(()=>[]);
       await dbRun(_sb.from("orders").delete().eq("id",id));
+      if(pdfs.length) await _sb.storage.from("sales-orders").remove(pdfs.map(d=>d.path));   // a leftover file never blocks the delete
       await logAudit("order_delete","order",id,{before:orders.find(o=>o.id===id)||null,license_plates:(onOrder||[]).map(l=>l.id)});
     } finally { await fetchAll(); }
   }
@@ -1346,7 +1359,7 @@ function useData() {
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
     loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,setShipsDirect,setStockedAt,setFabStock,moveFabStock,allFabricators:fabricators,movePart,movePartsBulk,recordBinLabelPrint,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,updatePartDescription,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
       saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,assemblyLinesFor:(id)=>asmLines.filter(l=>l.assembly_part_id===id),updateListType,
-      createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,listSalesOrderPdfs,uploadOrderPdf,removeOpenMaintLines,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
+      createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,listSalesOrderPdfs,uploadOrderPdf,deleteOrderPdfs,removeOpenMaintLines,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,substitutePart,queueItemLabels,updateLabelQueue,removeLabelQueue}};
 }
 
@@ -5167,7 +5180,7 @@ function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actio
       <span><b>{g.n}</b> · {g.rows.length} lines{order.ship_date?` · ships ${fmtDate(order.ship_date)}`:""}{g.rows[0].slip_date?` · QuickBooks slip dated ${fmtDate(g.rows[0].slip_date)}`:""}{g.rows[0].source_file?` · ${g.rows[0].source_file}`:""}</span>
       <span style={{flex:1}}/>
       {pdfOf(g)&&<button disabled={busy} onClick={()=>run(async()=>{const u=await actions.getSalesOrderPdfUrl(pdfOf(g).path);window.open(u,"_blank","noopener");})} style={{border:`1px solid ${C.navy}`,background:C.white,color:C.navy,borderRadius:4,padding:"2px 8px",fontSize:12,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>📄 View PDF</button>}
-      <button disabled={busy} onClick={()=>{if(window.confirm(`Remove the ${g.n} packing list from this order?`))run(()=>actions.deletePackingList(order.id,g.n));}} style={{border:`1px solid ${C.redBorder}`,background:C.white,color:C.red,borderRadius:4,padding:"2px 8px",fontSize:12,cursor:"pointer"}}>Remove</button>
+      <button disabled={busy} onClick={()=>{if(window.confirm(`Remove the ${g.n} packing list${pdfOf(g)?" and its PDF":""} from this order?`))run(async()=>{ try{ await actions.deletePackingList(order.id,g.n); } finally { onPdfsChanged?.(); } });}} style={{border:`1px solid ${C.redBorder}`,background:C.white,color:C.red,borderRadius:4,padding:"2px 8px",fontSize:12,cursor:"pointer"}}>Remove</button>
     </div>)}
     {msg&&<div style={{marginTop:8,fontSize:12,fontWeight:600,color:msg.ok?C.greenText:C.red}}>{msg.text}</div>}
     {slips&&<Modal title="Review packing lists before loading" width={1000} onClose={()=>setSlips(null)} confirmClose="Discard these packing lists? Nothing has been loaded yet.">
@@ -5363,7 +5376,8 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
         <Badge color={isMaint?"navy":"blue"}>{isMaint?"Maintenance PO":"Manufacturing"}</Badge>
         <span style={{fontSize:11,color:C.textLight}}>Created {fmtDate((order.created_at||"").slice(0,10))}</span>
         {order.part_numbering==="old"&&<Badge color="amber">PDF used old part numbers</Badge>}
-        {pdfList.map(d=><button key={d.path} title={d.name} onClick={()=>run(async()=>{const u=await actions.getSalesOrderPdfUrl(d.path);window.open(u,"_blank","noopener");})} style={{border:`1px solid ${C.navy}`,background:C.white,color:C.navy,borderRadius:5,padding:"3px 10px",fontSize:12,fontWeight:700,cursor:"pointer"}}>📄 {pdfLabel(d)}</button>)}
+        {pdfList.map(d=><span key={d.path} style={{display:"inline-flex",gap:4,alignItems:"center"}}><button title={d.name} onClick={()=>run(async()=>{const u=await actions.getSalesOrderPdfUrl(d.path);window.open(u,"_blank","noopener");})} style={{border:`1px solid ${C.navy}`,background:C.white,color:C.navy,borderRadius:5,padding:"3px 10px",fontSize:12,fontWeight:700,cursor:"pointer"}}>📄 {pdfLabel(d)}</button>
+          {pdfLabel(d).startsWith("Old PDF")&&<button title="Delete this old PDF" disabled={busy} onClick={()=>{ if(window.confirm(`Delete ${d.name}? No packing list on this order uses it. This can't be undone.`)) run(async()=>{ await actions.deleteOrderPdfs(order.id,[d.path]); setPdfTick(t=>t+1); }); }} style={{border:`1px solid ${C.redBorder}`,background:C.white,color:C.red,borderRadius:4,padding:"3px 8px",fontSize:12,cursor:"pointer"}}>✕</button>}</span>)}
       </div>
       {(order.ship_to_name||order.ship_to_address)&&<div style={{fontSize:12,color:C.textMid,background:C.offWhite,borderRadius:8,padding:"8px 12px"}}>
         <b style={{color:C.navy}}>Ship to:</b> {[order.ship_to_name,order.ship_to_attn&&`Attn: ${order.ship_to_attn}`,order.ship_to_address,[order.ship_to_city,[order.ship_to_state,order.ship_to_zip].filter(Boolean).join(" ")].filter(Boolean).join(", "),order.ship_to_phone].filter(Boolean).join(" · ")}
@@ -5630,6 +5644,7 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
               :!hdr.orderType?"Set to Manufacturing because this import has Loose or Main Parts.":""}</div>
           <div style={g2}><Input label="Quote number" value={hdr.quote} onChange={setH("quote")}/><Input label="Customer P.O. number" value={hdr.po} onChange={setH("po")}/></div>
           <div style={g2}><Input label="Project name" value={hdr.projectName} onChange={setH("projectName")}/><Input label="Ship date" type="date" value={hdr.shipDate} onChange={setH("shipDate")}/></div>
+          {(!hdr.shipDate||hdr.shipDate<localToday())&&<div style={{fontSize:12,color:C.amber,fontWeight:700}}>⚠ {hdr.shipDate?"This ship date has passed. Slips often print the date they were made.":"No ship date."} Enter the real ship date; it sets when the parts are needed.</div>}
           <Input label="Notes" value={hdr.notes} onChange={setH("notes")}/>
         </div>
 
@@ -6637,7 +6652,7 @@ function AuditLogTab() {
     lp_create:"LP Created",lp_status:"LP Status",barcode_add:"Barcode Added",barcode_remove:"Barcode Removed",
     order_create:"Order Created",order_edit:"Order Edited",order_delete:"Order Deleted",
     order_line_add:"Vessel Added",order_line_edit:"Vessel Line Edited",order_line_delete:"Vessel Line Removed",
-    part_substitute:"Part Substituted",order_pdf_save:"Order PDF Saved",maint_line_add:"Maint. Line Added",maint_line_edit:"Maint. Line Edited",maint_line_delete:"Maint. Line Removed",
+    part_substitute:"Part Substituted",order_pdf_save:"Order PDF Saved",order_pdf_delete:"Order PDF Deleted",maint_line_add:"Maint. Line Added",maint_line_edit:"Maint. Line Edited",maint_line_delete:"Maint. Line Removed",
     vessel_model_add:"Vessel Model Added",vessel_model_edit:"Vessel Model Edited",vessel_model_delete:"Vessel Model Deleted",
     control_line_save:"Control List Line",control_line_delete:"Control List Line Removed",
     kit_add:"Kit Added",kit_edit:"Kit Edited",kit_delete:"Kit Deleted",kit_line_save:"Kit Line",kit_line_delete:"Kit Line Removed",
