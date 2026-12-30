@@ -5561,7 +5561,7 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
           <label><input type="checkbox" checked={opts.createLp} onChange={e=>setOpts(o=>({...o,createLp:e.target.checked}))}/> Create the license plate now (lines in PDF order; pick list sorts by bin)</label>
           {hdr.orderType==="maintenance"
             ? <label><input type="checkbox" checked={opts.addDemand} onChange={e=>setOpts(o=>({...o,addDemand:e.target.checked}))}/> Add the lines to order demand (Replenishment)</label>
-            : <span style={{fontSize:12,color:C.textLight}}>Manufacturing orders get their demand from the vessels you add to the order, so these lines aren't added to Replenishment.</span>}
+            : <span style={{fontSize:12,color:C.textLight}}>These lines go on the order's packing list, and Replenishment counts them as demand from there. Add the order's vessels to set the need-by dates; until then the ship date is used.</span>}
         </div>
         {problems.length>0&&<div style={{fontSize:12,color:C.red}}>{problems.slice(0,6).map((p,i)=><div key={i}>• {p}</div>)}{problems.length>6&&<div>…and {problems.length-6} more</div>}</div>}
         <div style={{display:"flex",justifyContent:"flex-end",gap:8}}>
