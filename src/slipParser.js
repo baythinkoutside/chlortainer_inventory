@@ -55,7 +55,7 @@ export function parseSlip(items) {
     po = restTokens.join(" ");
   }
 
-  const lines = []; const qtys = [];
+  const lines = []; const qtys = []; const descRows = [];
   for (let k = hdrIdx + 1; k < rows.length; k++) {
     const r = rows[k];
     if (/Shipping Discrepancies/i.test(rowText(r))) break;
@@ -63,9 +63,25 @@ export function parseSlip(items) {
     r.items.filter(i => i.x >= qtyMin && i.x <= qtyMax && QTY.test(i.str.trim()))
       .forEach(i => qtys.push({ y: r.y, page: r.page, val: parseFloat(i.str) }));
     const m = desc.match(/^(\d{4}[A-Z]?)(?:\s*[-–]\s*|\s+)(.*)$/);
-    if (m) lines.push({ no: m[1], desc: m[2].trim(), y: r.y, page: r.page, qty: null, row: lines.length + 1 });
-    else if (desc && lines.length) lines[lines.length - 1].desc += " " + desc;   // wrapped description
+    if (desc) descRows.push({ m, desc, y: r.y, page: r.page });
   }
+  // A row with its own quantity is a parts line even when its number can't be read (e.g. an edited PDF that
+  // splits "6203" into pieces). Keep it as an unread line so someone has to choose the part; never drop it.
+  const owned = new Set();
+  const strays = qtys.filter(q => {
+    const near = descRows.filter(d => d.page === q.page && Math.abs(d.y - q.y) <= 6).sort((a, b) => Math.abs(a.y - q.y) - Math.abs(b.y - q.y))[0];
+    if (near) owned.add(near);
+    return !near && !descRows.some(d => d.page === q.page && Math.abs(d.y - q.y) <= 14);
+  });
+  let prev = null;
+  for (const d of descRows) {
+    const unread = !d.m && owned.has(d) && (!prev || owned.has(prev));
+    if (d.m || unread) {
+      lines.push({ no: d.m ? d.m[1] : "", desc: d.m ? d.m[2].trim() : d.desc, y: d.y, page: d.page, qty: null, row: lines.length + 1, ...(unread ? { unread: true } : {}) });
+      prev = d;
+    } else if (lines.length) lines[lines.length - 1].desc += " " + d.desc;   // wrapped description
+  }
+  strays.forEach(q => lines.push({ no: "", desc: "(no part number or description could be read)", y: q.y, page: q.page, qty: null, row: lines.length + 1, unread: true }));
   // Attach each quantity to the nearest line that still has none (same-row matches win first)
   const pairs = [];
   qtys.forEach((q, qi) => lines.forEach((l, li) => { if (l.page === q.page) pairs.push({ d: Math.abs(q.y - l.y), qi, li }); }));
