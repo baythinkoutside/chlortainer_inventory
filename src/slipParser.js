@@ -111,7 +111,7 @@ export function parseAddress(lines) {
 export function guessListType(title, listNames) {
   const t = (title || "").toLowerCase();
   return listNames.find(n => t.includes(n.toLowerCase())) ||
-         listNames.find(n => t.includes(n.toLowerCase().split(" ")[0])) || "";
+         listNames.find(n => new RegExp(`\\b${n.toLowerCase().split(" ")[0]}\\b`).test(t)) || "";   // whole word, so "Maintenance" isn't read as Main
 }
 
 const words = s => new Set((s || "").toLowerCase().replace(/[^a-z0-9"/. ]+/g, " ").split(/\s+/).filter(w => w.length > 2));
