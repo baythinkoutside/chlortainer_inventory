@@ -2,6 +2,7 @@
 import { useState, useEffect, useRef, useMemo, useId, Component } from "react";
 import { forecast, FIRM_STATUSES } from "./replenishment.js";
 import BinLabelsTab, { LP_LABEL_SIZES, lpBoxes, printLpLabels, partsNeedingNewLabels, printBinLabelsBatch, binLabelStockName } from "./BinLabels.jsx";
+import { readJclFile, parseJcl, compareJcl, VESSEL_TYPES } from "./jclParser.js";
 import { parseSlip, guessListType, matchPart, matchPartScheme, similarity } from "./slipParser.js";
 import { exportInventoryWorkbook } from "./inventoryExport.js";
 
@@ -1267,9 +1268,25 @@ function useData() {
       await logAudit("order_delete","order",id,{before:orders.find(o=>o.id===id)||null,license_plates:(onOrder||[]).map(l=>l.id)});
     } finally { await fetchAll(); }
   }
-  async function addOrderLine(f){
-    await dbRun(_sb.from("order_lines").insert({order_id:f.order_id,vessel_model_id:f.vessel_model_id,units:+f.units||1,paint_start_date:f.paint_start_date||null,ship_date:f.ship_date||null,status:f.status||"Lists Final",notes:f.notes||null}));
-    await logAudit("order_line_add","order",f.order_id,{vessel_model_id:f.vessel_model_id,units:+f.units||1,paint_start_date:f.paint_start_date}); await fetchAll();
+  // Vessels are one line each, so every vessel can carry its own hand, serial number and dates.
+  async function addVessels(orderId,n,f){
+    const {data:have,error}=await _sb.from("order_lines").select("vessel_no").eq("order_id",orderId);
+    if(error) throw new Error(error.message);
+    const base=Math.max(0,(have||[]).length,...(have||[]).map(l=>+l.vessel_no||0));
+    await dbRun(_sb.from("order_lines").insert(Array.from({length:n},(_,i)=>({order_id:orderId,units:1,vessel_no:base+i+1,vessel_type:f.vessel_type,paint_start_date:f.paint_start_date||null,status:"Lists Final"}))));
+    await logAudit("order_line_add","order",orderId,{vessels:n,vessel_type:f.vessel_type,paint_start_date:f.paint_start_date||null}); await fetchAll();
+  }
+  // Saves a confirmed Job Control List: updates or adds the vessel lines, and keeps the list's parts for comparing.
+  // It never changes packing lines, license plates or stock.
+  async function saveJobControl(orderId,jcl,rows,removeIds=[]){
+    try{
+      for(const {id,vessel} of rows.filter(x=>x.id)){ await dbRun(_sb.from("order_lines").update(vessel).eq("id",id)); }
+      const add=rows.filter(x=>!x.id).map(x=>({order_id:orderId,units:1,status:"Lists Final",...x.vessel}));
+      if(add.length) await dbRun(_sb.from("order_lines").insert(add));
+      if(removeIds.length) await dbRun(_sb.from("order_lines").delete().in("id",removeIds));
+      await dbRun(_sb.from("orders").update({job_control:jcl}).eq("id",orderId));
+      await logAudit("job_control_load","order",orderId,{file:jcl.file,vessels:rows.map(x=>x.vessel),added:add.length,updated:rows.length-add.length,removed:removeIds.length,previous_file:orders.find(o=>o.id===orderId)?.job_control?.file||null});
+    } finally { await fetchAll(); }
   }
   async function updateOrderLine(line,changes){
     await dbRun(_sb.from("order_lines").update(changes).eq("id",line.id));
@@ -1396,7 +1413,7 @@ function useData() {
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
     loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,setShipsDirect,setStockedAt,setFabStock,moveFabStock,allFabricators:fabricators,movePart,movePartsBulk,recordBinLabelPrint,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,updatePartDescription,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
       saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,assemblyLinesFor:(id)=>asmLines.filter(l=>l.assembly_part_id===id),updateListType,
-      createOrder,updateOrder,updateFabricator,applySlipNumbers,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,listSalesOrderPdfs,uploadOrderPdf,deleteOrderPdfs,removeOpenMaintLines,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
+      createOrder,updateOrder,updateFabricator,applySlipNumbers,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,listSalesOrderPdfs,uploadOrderPdf,deleteOrderPdfs,removeOpenMaintLines,getAppSetting,setAppSetting,addVessels,saveJobControl,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,substitutePart,queueItemLabels,updateLabelQueue,removeLabelQueue}};
 }
 
@@ -5017,38 +5034,148 @@ function NewOrderModal({ customers, actions, onClose, onCreated }) {
 
 // Vessels set when an order's parts are needed and whether that demand is firm. They never set parts or
 // quantities; those come only from the packing slips, so vessels can be added once a slip is loaded.
-function VesselLines({ order, lines, vesselModels, loadedLists=[], actions }) {
+const vesselTitle=(ol,vesselModels)=>[ol.vessel_type||vesselModels.find(m=>m.id===ol.vessel_model_id)?.name||ol.vessel_model_id,ol.hand,ol.condition==="Refurbished"?"Refurbished":""].filter(Boolean).join(" · ");
+const byVesselNo=(a,b)=>(a.vessel_no??1e6)-(b.vessel_no??1e6)||String(a.created_at||"").localeCompare(String(b.created_at||""));
+const JCL_FIELDS=[["vessel_type","Type"],["hand","Hand"],["condition","Condition"],["fabricator","Fabricator"],["tgo_po","TGO PO"],["delivery","Delivery"]];
+
+// What the Job Control List and the packing slips disagree on. Reports only.
+function JclCompare({ jcl, packingLines, parts }){
+  const cmp=useMemo(()=>compareJcl(jcl.parts||[],packingLines,parts),[jcl,packingLines,parts]);
+  if(jcl.perVessel) return <div style={{fontSize:12,color:C.textMid}}>This list gives some quantities per vessel, so the app can't compare it with the packing slips. Check it by hand.</div>;
+  // A slip that covers only a few of the listed parts is an add-on order, not a list with everything missing.
+  const partial=cmp.lists.filter(l=>l.rows.filter(r=>r.kind==="missing").length>l.checked/2);
+  const full=cmp.lists.filter(l=>!partial.includes(l)), rows=full.flatMap(l=>l.rows.map(r=>({...r,list:l.list})));
+  const num=n=>+Number(n).toFixed(2);
+  return <div style={{display:"grid",gap:6,fontSize:13}}>
+    {rows.length===0&&full.length>0&&<div style={{color:C.greenText,fontWeight:700}}>✓ Parts match the packing slips ({full.map(l=>l.list).join(", ")}).</div>}
+    {rows.length>0&&<div style={{background:C.warnBg,border:`1px solid ${C.warnBdr}`,borderRadius:6,padding:"8px 12px"}}>
+      <div style={{fontWeight:800,color:C.warnText,marginBottom:4}}>⚠ {rows.length} difference{rows.length>1?"s":""} from the packing slips</div>
+      <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",fontSize:12}}>
+        <thead><tr>{["List","Part","Job Control List","Packing slip"].map(h=><th key={h} style={{textAlign:"left",padding:"3px 8px 3px 0",color:C.textMid}}>{h}</th>)}</tr></thead>
+        <tbody>{rows.map((r,i)=><tr key={i} style={{borderTop:`1px solid ${C.warnBdr}`}}>
+          <td style={{padding:"4px 8px 4px 0",whiteSpace:"nowrap"}}>{r.list}</td>
+          <td style={{padding:"4px 8px 4px 0"}}><b style={{fontFamily:"monospace"}}>{r.part_id||r.no}</b> {r.desc}</td>
+          <td style={{padding:"4px 8px 4px 0",fontWeight:700}}>{r.kind==="extra"?"Not listed":num(r.jcl)}</td>
+          <td style={{padding:"4px 0",fontWeight:700}}>{r.kind==="missing"?"Not on slip":num(r.slip)}</td></tr>)}</tbody>
+      </table></div>
+      <div style={{fontSize:12,color:C.textMid,marginTop:6}}>Nothing was changed. Packing slips decide what is picked. If a slip is wrong, get a corrected one and upload it.</div>
+    </div>}
+    {partial.map(l=><div key={l.list} style={{fontSize:12,color:C.textMid}}>{l.list}: the slip covers only some of the listed parts, as on an add-on order, so it wasn't compared.</div>)}
+    {cmp.notLoaded.length>0&&<div style={{fontSize:12,color:C.textMid}}>No packing slip loaded yet for {cmp.notLoaded.join(" and ")}.</div>}
+  </div>;
+}
+
+// Review of a Job Control List before anything is saved.
+function JclReviewModal({ order, file, sheets, lines, packingLines, parts, vesselModels, actions, onClose }){
+  const live=[...lines].sort(byVesselNo);
+  const [tab,setTab]=useState(0); const sheet=sheets[tab];
+  const start=s=>s.vessels.map(v=>({...v}));
+  const [vs,setVs]=useState(()=>start(sheets[0]));
+  const [paint,setPaint]=useState("");
+  const [dropExtra,setDropExtra]=useState(false);
+  const [poOk,setPoOk]=useState(false);
   const [busy,run]=useRun();
-  const [add,setAdd]=useState({vessel_model_id:"",units:1,paint_start_date:"",ship_date:""});
-  const modelName=(id)=>vesselModels.find(m=>m.id===id)?.name||id;
+  const set=(i,k)=>e=>setVs(p=>p.map((v,n)=>n===i?{...v,[k]:e.target.value}:v));
+  const extra=live.slice(vs.length);
+  const key=x=>String(x||"").toUpperCase().replace(/[^A-Z0-9]/g,"");
+  const poDiff=sheet.customerPo&&!/pending/i.test(sheet.customerPo)&&order.po_number&&key(sheet.customerPo)!==key(order.po_number);
+  const problems=[]; if(vs.some(v=>!v.vessel_type)) problems.push("Choose the type for every vessel."); if(poDiff&&!poOk) problems.push("Confirm that this list belongs to this order.");
+  const jcl={file:file.name,tab:sheet.tab,job:sheet.job,date:sheet.date,customer_po:sheet.customerPo,perVessel:sheet.perVessel,parts:sheet.parts,uploaded_at:new Date().toISOString()};
+  async function save(){
+    const rows=vs.map((v,i)=>{ const cur=live[i];
+      const vessel={vessel_no:i+1,vessel_type:v.vessel_type,hand:v.hand||null,condition:v.condition||"New",fabricator:(v.fabricator||"").trim()||null,tgo_po:(v.tgo_po||"").trim()||null,delivery:(v.delivery||"").trim()||null,jcl_source:v.source||null};
+      if(paint) vessel.paint_start_date=paint;
+      if(v.serial_no&&!cur?.serial_no) vessel.serial_no=v.serial_no;   // a serial already entered is never overwritten
+      return {id:cur?.id,vessel}; });
+    if(await run(()=>actions.saveJobControl(order.id,jcl,rows,dropExtra?extra.map(l=>l.id):[]))) onClose(true);
+  }
+  const f={...inputStyle,padding:"5px 8px",fontSize:12};
+  return <Modal title="Review the Job Control List" width={1000} onClose={()=>onClose(false)} confirmClose="Close without saving? Nothing has been loaded yet.">
+    <div style={{display:"grid",gap:14}}>
+      <div style={{fontSize:13,color:C.textMid}}><b style={{color:C.navy}}>{sheet.job||file.name}</b>{sheet.date?` · dated ${sheet.date}`:""}{sheet.customerPo?` · customer PO ${sheet.customerPo}`:""}<div style={{fontSize:12,marginTop:2}}>{file.name}. Check each vessel. Nothing is saved until you press Save.</div></div>
+      {sheets.length>1&&<Sel label="This file has more than one vessel tab. Which one is this job?" value={tab} onChange={e=>{ const n=+e.target.value; setTab(n); setVs(start(sheets[n])); }}>{sheets.map((s,i)=><option key={i} value={i}>{s.tab}</option>)}</Sel>}
+      {poDiff&&<div style={{background:"#FFF0F2",border:`1px solid ${C.redBorder}`,borderRadius:6,padding:"8px 12px",fontSize:13,color:C.red}}><b>⚠ The customer PO doesn't match.</b> The list says {sheet.customerPo}. This order has {order.po_number}.
+        <label style={{display:"block",marginTop:6,color:C.textDark}}><input type="checkbox" checked={poOk} onChange={e=>setPoOk(e.target.checked)}/> This is the right list for this order</label></div>}
+      {sheet.notes.map((n,i)=><div key={i} style={{fontSize:12,fontWeight:700,color:C.warnText}}>⚠ {n}</div>)}
+      {vs.map((v,i)=>{ const cur=live[i];
+        const diffs=cur?JCL_FIELDS.filter(([k])=>(cur[k]||"")!==(v[k]||"")&&(cur[k]||(k==="vessel_type"&&cur.vessel_model_id))):[];
+        return <div key={i} style={{border:`1.5px solid ${C.border}`,borderRadius:8,padding:12,display:"grid",gap:8}}>
+          <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}><b style={{color:C.navy}}>Vessel {i+1}</b><Badge color={cur?"blue":"green"}>{cur?"Updates the line on this order":"New line"}</Badge></div>
+          <div style={{fontSize:12,color:C.textMid}}>List says: “{v.source}”</div>
+          <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(140px,1fr))",gap:10}}>
+            <Field label="Type"><select aria-label={`Vessel ${i+1} type`} value={v.vessel_type} onChange={set(i,"vessel_type")} style={f}><option value="">Choose…</option>{VESSEL_TYPES.map(t=><option key={t}>{t}</option>)}</select></Field>
+            <Field label="Hand"><select aria-label={`Vessel ${i+1} hand`} value={v.hand} onChange={set(i,"hand")} style={f}><option value="">Not given</option><option value="LH">LH (left)</option><option value="RH">RH (right)</option></select></Field>
+            <Field label="Condition"><select aria-label={`Vessel ${i+1} condition`} value={v.condition} onChange={set(i,"condition")} style={f}><option>New</option><option>Refurbished</option></select></Field>
+            <Field label="Fabricator"><input aria-label={`Vessel ${i+1} fabricator`} value={v.fabricator} onChange={set(i,"fabricator")} style={f}/></Field>
+            <Field label="TGO PO"><input aria-label={`Vessel ${i+1} TGO PO`} value={v.tgo_po} onChange={set(i,"tgo_po")} style={f}/></Field>
+            <Field label="Delivery on the list"><input aria-label={`Vessel ${i+1} delivery`} value={v.delivery} onChange={set(i,"delivery")} style={f}/></Field>
+          </div>
+          {diffs.length>0&&<div style={{fontSize:12,color:C.warnText,fontWeight:700}}>Changes: {diffs.map(([k,l])=>`${l} ${cur[k]||vesselModels.find(m=>m.id===cur.vessel_model_id)?.name||"blank"} → ${v[k]||"blank"}`).join("; ")}</div>}
+        </div>; })}
+      {extra.length>0&&<div style={{background:C.warnBg,border:`1px solid ${C.warnBdr}`,borderRadius:6,padding:"8px 12px",fontSize:13,color:C.warnText}}>This order has {extra.length} more vessel line{extra.length>1?"s":""} than the list: {extra.map(l=>vesselTitle(l,vesselModels)+(l.serial_no?` (${l.serial_no})`:"")).join("; ")}.
+        <label style={{display:"block",marginTop:6}}><input type="checkbox" checked={dropExtra} onChange={e=>setDropExtra(e.target.checked)}/> Remove {extra.length>1?"them":"it"} when I save</label></div>}
+      <div style={{maxWidth:280}}><Input label="Paint start for every vessel (optional)" type="date" value={paint} onChange={e=>setPaint(e.target.value)}/></div>
+      <div style={{fontSize:12,color:C.textMid,marginTop:-8}}>The Job Control List doesn't give a paint date. {paint?"":"Left blank, dates already on the vessels stay, and vessels without one use the order's ship date."}</div>
+      <div><div style={{fontWeight:800,fontSize:13,color:C.navy,marginBottom:6}}>Parts check</div><JclCompare jcl={jcl} packingLines={packingLines} parts={parts}/></div>
+      {problems.map(x=><div key={x} style={{fontSize:12,color:C.red,fontWeight:700}}>• {x}</div>)}
+      <div style={{display:"flex",gap:8,justifyContent:"flex-end"}}><Btn variant="outline" onClick={()=>onClose(false)}>Cancel</Btn><Btn disabled={busy||problems.length>0} onClick={save}>{busy?"Saving…":`Save ${vs.length} vessel${vs.length===1?"":"s"}`}</Btn></div>
+    </div>
+  </Modal>;
+}
+
+function VesselLines({ order, lines, vesselModels, loadedLists=[], packingLines=[], parts=[], actions }) {
+  const [busy,run]=useRun();
+  const [add,setAdd]=useState({vessel_type:"",units:1,paint_start_date:""});
+  const [review,setReview]=useState(null); const [err,setErr]=useState(""); const [reading,setReading]=useState(false);
   const locked=loadedLists.length===0;
+  const jcl=order.job_control;
   const nextOf=(s)=>{const i=LINE_STATUSES.indexOf(s); return (i>=0&&i<LINE_STATUSES.indexOf("Shipped"))?LINE_STATUSES[i+1]:null;};
+  async function onFile(e){
+    const file=e.target.files?.[0]; e.target.value=""; if(!file) return;
+    setErr(""); setReading(true);
+    try{ const r=parseJcl(await readJclFile(file)); if(r.error) setErr(r.error); else setReview({file,sheets:r.sheets}); }
+    catch(x){ setErr("Could not read this file: "+(x.message||x)); }
+    setReading(false);
+  }
+  const upload=<label style={{display:"inline-block",padding:"7px 14px",borderRadius:6,background:locked?C.textLight:C.navy,color:"#fff",fontSize:13,fontWeight:700,cursor:locked||reading?"not-allowed":"pointer"}}>
+    {reading?"Reading…":jcl?"Upload updated list":"Upload Job Control List"}<input type="file" accept=".xlsx" disabled={locked||reading} onChange={onFile} style={{display:"none"}}/></label>;
   return <div>
+    <div style={{border:`1.5px solid ${C.border}`,borderRadius:8,padding:12,marginBottom:12,background:C.white,display:"grid",gap:8}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+        <div style={{flex:"1 1 240px"}}><div style={{fontWeight:800,fontSize:13,color:C.navy}}>Job Control List</div>
+          <div style={{fontSize:12,color:locked?C.warnText:C.textMid,fontWeight:locked?700:400}}>{locked?"🔒 Load this order's packing slips first. Parts and quantities come only from them.":jcl?`${jcl.file} · loaded ${fmtDate(String(jcl.uploaded_at).slice(0,10))}`:"Fills in the vessels, and checks the list's parts against the packing slips."}</div></div>
+        {upload}
+      </div>
+      {err&&<div style={{fontSize:12,color:C.red,fontWeight:700}}>{err}</div>}
+      {jcl&&!locked&&<JclCompare jcl={jcl} packingLines={packingLines} parts={parts}/>}
+    </div>
+    {review&&<JclReviewModal order={order} file={review.file} sheets={review.sheets} lines={lines} packingLines={packingLines} parts={parts} vesselModels={vesselModels} actions={actions} onClose={()=>setReview(null)}/>}
     {lines.length===0&&<div style={{fontSize:12,color:C.textLight,padding:"8px 0"}}>No vessels on this order yet.</div>}
-    {lines.map(ol=>{
+    {[...lines].sort(byVesselNo).map((ol,n)=>{
       const firm=FIRM_STATUSES.includes(ol.status);
       const next=nextOf(ol.status);
+      const facts=[ol.fabricator&&`Built by ${ol.fabricator}`,ol.tgo_po&&`TGO PO ${ol.tgo_po}`,ol.delivery&&`Delivery ${ol.delivery}`].filter(Boolean);
       return <div key={ol.id} style={{border:`1.5px solid ${C.border}`,borderRadius:8,padding:12,marginBottom:10,background:C.white}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap",marginBottom:8}}>
           <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
-            <span style={{fontWeight:800,color:C.navy,fontSize:14}}>{modelName(ol.vessel_model_id)}</span>
+            <span style={{fontWeight:800,color:C.navy,fontSize:14}}>Vessel {n+1}: {vesselTitle(ol,vesselModels)}{ol.units>1?` × ${ol.units}`:""}</span>
             <Badge color={lineStatusColor(ol.status)}>{ol.status}</Badge>
             {!["Shipped","Cancelled"].includes(ol.status)&&<Badge color={firm?"green":"amber"}>{firm?"Firm demand":"Tentative"}</Badge>}
           </div>
-          <button disabled={busy} onClick={()=>{if(window.confirm("Remove this vessel line?"))run(()=>actions.deleteOrderLine(ol));}} style={{width:26,height:26,borderRadius:4,border:`1px solid ${C.redBorder}`,background:C.white,cursor:"pointer",color:C.red,fontSize:12}}>✕</button>
+          <button aria-label={`Remove vessel ${n+1}`} disabled={busy} onClick={()=>{if(window.confirm("Remove this vessel line?"))run(()=>actions.deleteOrderLine(ol));}} style={{width:26,height:26,borderRadius:4,border:`1px solid ${C.redBorder}`,background:C.white,cursor:"pointer",color:C.red,fontSize:12}}>✕</button>
         </div>
+        {facts.length>0&&<div style={{fontSize:12,color:C.textMid,marginBottom:8}}>{facts.join(" · ")}</div>}
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(130px,1fr))",gap:10,alignItems:"end"}}>
-          <Field label="Vessels">
-            <input key={ol.id+":u"+ol.units} type="number" min="1" step="1" defaultValue={ol.units} style={{...inputStyle,fontFamily:"monospace",fontWeight:700}}
-              onBlur={e=>{const v=Math.max(1,Math.round(+e.target.value||1)); if(v!==ol.units)run(()=>actions.updateOrderLine(ol,{units:v}));}}/>
+          <Field label="Serial number (after hydro)">
+            <input aria-label={`Vessel ${n+1} serial number`} key={ol.id+":n"+ol.serial_no} defaultValue={ol.serial_no||""} style={{...inputStyle,fontFamily:"monospace"}}
+              onBlur={e=>{const v=e.target.value.trim()||null; if(v!==(ol.serial_no||null))run(()=>actions.updateOrderLine(ol,{serial_no:v}));}}/>
           </Field>
           <Field label="Paint start (planned)">
-            <input key={ol.id+":p"+ol.paint_start_date} type="date" defaultValue={ol.paint_start_date||""} style={inputStyle}
+            <input aria-label={`Vessel ${n+1} paint start`} key={ol.id+":p"+ol.paint_start_date} type="date" defaultValue={ol.paint_start_date||""} style={inputStyle}
               onBlur={e=>{const v=e.target.value||null; if(v!==(ol.paint_start_date||null))run(()=>actions.updateOrderLine(ol,{paint_start_date:v}));}}/>
           </Field>
-          <Field label="Ship date (optional)">
-            <input key={ol.id+":s"+ol.ship_date} type="date" defaultValue={ol.ship_date||""} style={inputStyle}
-              onBlur={e=>{const v=e.target.value||null; if(v!==(ol.ship_date||null))run(()=>actions.updateOrderLine(ol,{ship_date:v}));}}/>
+          <Field label="Hand">
+            <select value={ol.hand||""} disabled={busy} style={inputStyle} onChange={e=>run(()=>actions.updateOrderLine(ol,{hand:e.target.value||null}))}><option value="">Not given</option><option>LH</option><option>RH</option></select>
           </Field>
           <Field label="Status">
             <select value={ol.status} disabled={busy} style={inputStyle} onChange={e=>run(()=>actions.updateOrderLine(ol,{status:e.target.value}))}>
@@ -5058,7 +5185,7 @@ function VesselLines({ order, lines, vesselModels, loadedLists=[], actions }) {
         </div>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap",marginTop:10}}>
           <div style={{fontSize:11,color:C.textMid}}>
-            {!ol.paint_start_date&&<div style={{color:C.warnText,fontWeight:700,marginTop:2}}>⚠ Set the planned paint-start date. Until then, parts are dated from the ship date.</div>}
+            {!ol.paint_start_date&&!["Shipped","Cancelled"].includes(ol.status)&&<div style={{color:C.warnText,fontWeight:700,marginTop:2}}>⚠ Set the planned paint-start date. Until then, parts are dated from the order's ship date.</div>}
           </div>
           {next&&<Btn variant="outline" style={{padding:"5px 12px",fontSize:12}} disabled={busy}
             onClick={()=>{if(next==="Shipped"&&!window.confirm("Mark this vessel as shipped? This changes the vessel only. Parts leave the forecast as they are picked, or when the order closes."))return; run(()=>actions.updateOrderLine(ol,{status:next}));}}>→ {next}</Btn>}
@@ -5066,19 +5193,18 @@ function VesselLines({ order, lines, vesselModels, loadedLists=[], actions }) {
       </div>;
     })}
     <div style={{background:"#EBF2FA",border:"1px solid #9DC3E6",borderRadius:8,padding:12}}>
-      <div style={{fontSize:12,fontWeight:700,color:C.navy,marginBottom:4}}>+ Add vessels</div>
+      <div style={{fontSize:12,fontWeight:700,color:C.navy,marginBottom:4}}>+ Add vessels by hand</div>
       <div style={{fontSize:12,color:locked?C.warnText:C.textMid,fontWeight:locked?700:400,marginBottom:8}}>{locked
         ? "🔒 Load this order's packing slips first. Parts and quantities come only from them."
-        : `Packing slips loaded: ${loadedLists.join(", ")}. Load every slip this order needs before adding vessels. Vessels set the need-by date, not the parts. An add-on order for missed parts doesn't need a vessel.`}</div>
+        : `Packing slips loaded: ${loadedLists.join(", ")}. Load every slip this order needs first. Vessels set the need-by date, not the parts. An add-on order for missed parts doesn't need a vessel.`}</div>
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(130px,1fr))",gap:8,alignItems:"end"}}>
-        <Sel value={add.vessel_model_id} disabled={locked} onChange={e=>setAdd(a=>({...a,vessel_model_id:e.target.value}))}>
-          <option value="">Vessel model…</option>{vesselModels.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}
+        <Sel value={add.vessel_type} disabled={locked} onChange={e=>setAdd(a=>({...a,vessel_type:e.target.value}))}>
+          <option value="">Vessel type…</option>{VESSEL_TYPES.map(t=><option key={t}>{t}</option>)}
         </Sel>
-        <input type="number" min="1" value={add.units} disabled={locked} onChange={e=>setAdd(a=>({...a,units:e.target.value}))} style={{...inputStyle,fontFamily:"monospace"}} title="Number of vessels"/>
+        <input type="number" min="1" max="50" value={add.units} disabled={locked} onChange={e=>setAdd(a=>({...a,units:e.target.value}))} style={{...inputStyle,fontFamily:"monospace"}} title="Number of vessels"/>
         <input type="date" value={add.paint_start_date} disabled={locked} onChange={e=>setAdd(a=>({...a,paint_start_date:e.target.value}))} style={inputStyle} title="Planned paint start"/>
-        <Btn variant="outline" disabled={locked||!add.vessel_model_id||busy} onClick={()=>run(async()=>{await actions.addOrderLine({order_id:order.id,...add});setAdd({vessel_model_id:"",units:1,paint_start_date:"",ship_date:""});})}>Add</Btn>
+        <Btn variant="outline" disabled={locked||!add.vessel_type||busy} onClick={()=>run(async()=>{await actions.addVessels(order.id,Math.max(1,Math.min(50,Math.round(+add.units||1))),add);setAdd({vessel_type:"",units:1,paint_start_date:""});})}>Add</Btn>
       </div>
-      {vesselModels.length===0&&<div style={{fontSize:11,color:C.red,marginTop:6}}>Create a vessel model on the Control Lists tab first.</div>}
     </div>
   </div>;
 }
@@ -5577,7 +5703,7 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
       <SectionTitle>{isMaint?"Purchase order lines":"Vessels on this order"}</SectionTitle>
       {isMaint
         ? <MaintenanceLines order={order} lines={maintLines.filter(l=>l.order_id===order.id)} parts={parts} maintKits={maintKits} kitLines={kitLines} actions={actions}/>
-        : <VesselLines order={order} lines={orderLines.filter(l=>l.order_id===order.id)} vesselModels={vesselModels} loadedLists={[...new Set((packingLines||[]).filter(l=>l.order_id===order.id).map(l=>l.list_type))]} actions={actions}/>}
+        : <VesselLines order={order} lines={orderLines.filter(l=>l.order_id===order.id)} vesselModels={vesselModels} parts={parts} packingLines={(packingLines||[]).filter(l=>l.order_id===order.id)} loadedLists={[...new Set((packingLines||[]).filter(l=>l.order_id===order.id).map(l=>l.list_type))]} actions={actions}/>}
     </div>
   </Modal>;
 }
@@ -6827,7 +6953,7 @@ function AuditLogTab() {
     lp_create:"LP Created",lp_status:"LP Status",barcode_add:"Barcode Added",barcode_remove:"Barcode Removed",
     order_create:"Order Created",order_edit:"Order Edited",order_delete:"Order Deleted",
     order_line_add:"Vessel Added",order_line_edit:"Vessel Line Edited",order_line_delete:"Vessel Line Removed",
-    part_substitute:"Part Substituted",fabricator_edit:"Fabricator Edited",order_pdf_save:"Order PDF Saved",order_pdf_delete:"Order PDF Deleted",maint_line_add:"Maint. Line Added",maint_line_edit:"Maint. Line Edited",maint_line_delete:"Maint. Line Removed",
+    part_substitute:"Part Substituted",fabricator_edit:"Fabricator Edited",job_control_load:"Job Control List Loaded",order_pdf_save:"Order PDF Saved",order_pdf_delete:"Order PDF Deleted",maint_line_add:"Maint. Line Added",maint_line_edit:"Maint. Line Edited",maint_line_delete:"Maint. Line Removed",
     vessel_model_add:"Vessel Model Added",vessel_model_edit:"Vessel Model Edited",vessel_model_delete:"Vessel Model Deleted",
     control_line_save:"Control List Line",control_line_delete:"Control List Line Removed",
     kit_add:"Kit Added",kit_edit:"Kit Edited",kit_delete:"Kit Deleted",kit_line_save:"Kit Line",kit_line_delete:"Kit Line Removed",
