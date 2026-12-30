@@ -5,7 +5,8 @@
 //   1. Manufacturing fulfillment. The order's loaded packing slips (Main/Loose/Spare) are the
 //      only source of its parts and quantities. Vessel lines never add or remove parts; they
 //      only set the need-by date and whether the demand is firm.
-//      Every list type is needed at the planned paint-start date minus pick/box/stage time,
+//      Every list type is needed at the planned paint start, or the order's ship date if that is
+//      earlier, minus pick/box/stage time,
 //      because staged parts ship when vessels pass hydro and move to paint.
 //   2. Customer maintenance POs: direct part lines and kits (confirmed POs only).
 //
@@ -65,7 +66,8 @@ const ANCHOR_FIELD = { paint_start: "paint_start_date", ship_date: "ship_date", 
 // Manufacturing demand -> dated demand events.
 // A manufacturing order needs exactly what its loaded packing slips list. An order with no packing
 // slip has no demand, whatever vessels are on it.
-// Dates and firmness come from the order's open vessel lines (earliest anchor wins); with none,
+// Firmness comes from the order's open vessel lines, and the date from the earliest of their paint start and
+// the order's own ship date. With no vessel lines,
 // the demand is firm and dated from the order's ship date.
 export function buildPlannedDemand({ orderLines, listTypes, today, packingLines = [], orders = [] }) {
   const typeInfo = Object.fromEntries(listTypes.map((t) => [t.name, t]));
@@ -96,7 +98,8 @@ export function buildPlannedDemand({ orderLines, listTypes, today, packingLines 
           .sort((a, b) => String(a.anchor || "9999").localeCompare(String(b.anchor || "9999")));
         const d = dated[0];
         firm = FIRM_STATUSES.includes(d.ol.status); allocated = ALLOCATED_STATUSES.includes(d.ol.status);
-        anchor = d.anchor || order.ship_date || null; fallback = d.fallback || (!d.anchor && !!order.ship_date); lineId = d.ol.id;
+        // Parts have to be ready for whichever comes first: their own ship date, or paint.
+        anchor = [d.anchor, order.ship_date].filter(Boolean).sort()[0] || null; fallback = d.fallback || (!d.anchor && !!order.ship_date); lineId = d.ol.id;
       }
       const qtyByPart = {};
       for (const pl of lines) qtyByPart[pl.part_id] = (qtyByPart[pl.part_id] || 0) + Number(pl.qty || 0);
