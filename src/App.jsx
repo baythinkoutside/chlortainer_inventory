@@ -1207,6 +1207,22 @@ function useData() {
       await dbRun(_sb.from("maintenance_order_lines").update({needed_by:changes.ship_date}).eq("order_id",id).eq("status","Open").eq("needed_by",oldShip));
     await logAudit("order_edit","order",id,changes); await fetchAll();
   }
+  // Reissued slips can carry a new quote or P.O. number. Updates the order and its license plates still at TGO;
+  // plates that have left keep the number they shipped under. source = the slips the numbers were read from.
+  async function applySlipNumbers(orderId,changes,source){
+    const o=orders.find(x=>x.id===orderId);
+    const before=Object.fromEntries(Object.keys(changes).map(k=>[k,o?.[k]||null]));
+    await dbRun(_sb.from("orders").update(changes).eq("id",orderId));
+    await logAudit("order_edit","order",orderId,{...changes,before,source});
+    const {data,error}=await _sb.from("license_plates").select("id,status").eq("order_id",orderId);
+    if(error) throw new Error(error.message);
+    const done=[];
+    for(const lp of (data||[]).filter(l=>lpIsPrep(l.status))){
+      await dbRun(_sb.from("license_plates").update(changes).eq("id",lp.id));
+      await logAudit("lp_edit","license_plate",lp.id,{after:changes,before,source}); done.push(lp.id);
+    }
+    await fetchAll(); return done;
+  }
   // Deletes an order together with its license plates. Picked parts go back to stock first. A license
   // plate that has left TGO is a shipping record, so an order that has one can't be deleted.
   async function deleteOrder(id){
@@ -1359,7 +1375,7 @@ function useData() {
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
     loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,setShipsDirect,setStockedAt,setFabStock,moveFabStock,allFabricators:fabricators,movePart,movePartsBulk,recordBinLabelPrint,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,updatePartDescription,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
       saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,assemblyLinesFor:(id)=>asmLines.filter(l=>l.assembly_part_id===id),updateListType,
-      createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,listSalesOrderPdfs,uploadOrderPdf,deleteOrderPdfs,removeOpenMaintLines,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
+      createOrder,updateOrder,applySlipNumbers,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,listSalesOrderPdfs,uploadOrderPdf,deleteOrderPdfs,removeOpenMaintLines,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,substitutePart,queueItemLabels,updateLabelQueue,removeLabelQueue}};
 }
 
@@ -5086,7 +5102,7 @@ async function readSlipPdf(file){
   return parseSlip(items);
 }
 
-function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actions, pdfs=null, onPdfsChanged }) {
+function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actions, lps=[], pdfs=null, onPdfsChanged }) {
   const isPhone=useIsPhone();
   const [busy,run]=useRun();
   const [slips,setSlips]=useState(null);     // review state: [{file,title,quote,slipDate,po,listType,error,lines:[...]}]
@@ -5114,7 +5130,7 @@ function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actio
           })});
       }catch(err){ out.push({file:f.name,error:"Could not read this file: "+(err.message||err),lines:[]}); }
     }
-    setReading(false); setSlips(out);
+    setReading(false); setNumPick({}); setSlips(out);
   }
   const upd=(si,fn)=>setSlips(prev=>prev.map((s,i)=>i===si?fn(s):s));
   const updLine=(si,li,ch)=>upd(si,s=>({...s,lines:s.lines.map((l,k)=>k===li?{...l,...ch}:l)}));
@@ -5129,18 +5145,39 @@ function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actio
     return p;
   });
   const goodSlips=(slips||[]).filter(s=>!s.error);
+  // Quote / P.O. numbers on the slips that differ from the order, with the slips they were read from.
+  const [numPick,setNumPick]=useState({});   // field → "change" | "keep"
+  const numDiffs=[["quote","quote_number","Quote number"],["po","po_number","P.O. number"]].map(([k,field,label])=>{
+    const cur=(order[field]||"").trim(); const by={};
+    goodSlips.forEach(s=>{ const v=(s[k]||"").trim(); if(v) (by[v]=by[v]||[]).push(s); });
+    const vals=Object.keys(by);
+    if(!vals.length||(vals.length===1&&vals[0]===cur)) return null;
+    return {k,field,label,cur,by,next:vals.length===1?vals[0]:null};
+  }).filter(Boolean);
+  numDiffs.filter(d=>d.next&&!numPick[d.field]).forEach(d=>problems.push(`Choose whether to change the ${d.label==="Quote number"?"quote number":"P.O. number"} to ${d.next}.`));
 
   async function saveAll(){
-    const notKept=[];
+    const notKept=[], loaded=[];
     for(const s of goodSlips){
       const had=mine.some(l=>l.list_type===s.listType);
       if(had&&!window.confirm(`"${s.listType}" is already loaded for this order. Replace it with ${s.file}?`)) continue;
       await actions.savePackingList(order.id,s.listType,s.lines.filter(l=>l.include),{slipDate:(()=>{const m=(s.slipDate||"").match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/);return m?`${m[3]}-${m[1].padStart(2,"0")}-${m[2].padStart(2,"0")}`:null;})(),file:s.file});
       try{ await actions.uploadOrderPdf(order.id,s.pdf); }catch{ notKept.push(s.file); }
+      loaded.push(s);
+    }
+    const changes={}, source=[];
+    numDiffs.filter(d=>d.next&&numPick[d.field]==="change").forEach(d=>{
+      const from=loaded.filter(s=>(s[d.k]||"").trim()===d.next);
+      if(from.length){ changes[d.field]=d.next; source.push(...from.map(s=>s.file)); }
+    });
+    let numMsg="";
+    if(Object.keys(changes).length){
+      const on=await actions.applySlipNumbers(order.id,changes,[...new Set(source)]);
+      numMsg=` ${numDiffs.filter(d=>changes[d.field]).map(d=>`${d.label} changed from ${d.cur||"blank"} to ${d.next}`).join("; ")} on the order${on.length?` and ${on.join(", ")}`:""}.`;
     }
     onPdfsChanged?.();
     const vesselOnMaint=order.order_type==="maintenance"&&goodSlips.some(s=>isVesselList(s.listType));
-    setMsg({ok:true,text:`Loaded ${goodSlips.length} packing list${goodSlips.length>1?"s":""}. If this order already has a license plate, open it and tap Update from order.${vesselOnMaint?" This order is set to Maintenance; if it's a vessel job, change Order type to Manufacturing.":""}${notKept.length?` ⚠ The lines loaded, but this PDF could not be saved: ${notKept.join(", ")}. Use Attach missing PDF(s) to try again.`:""}`}); setSlips(null);
+    setMsg({ok:true,text:`Loaded ${loaded.length} packing list${loaded.length===1?"":"s"}.${numMsg} If this order already has a license plate, open it and tap Update from order.${vesselOnMaint?" This order is set to Maintenance; if it's a vessel job, change Order type to Manufacturing.":""}${notKept.length?` ⚠ The lines loaded, but this PDF could not be saved: ${notKept.join(", ")}. Use Attach missing PDF(s) to try again.`:""}`}); setSlips(null);
   }
   // Each list's saved PDF, found by file name. pdfs is null until the order's folder has been read.
   const pdfOf=g=>{ const src=g.rows[0].source_file; return src&&pdfs?pdfs.find(d=>d.path===orderPdfPath(order.id,src))||null:null; };
@@ -5186,6 +5223,17 @@ function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actio
     {slips&&<Modal title="Review packing lists before loading" width={1000} onClose={()=>setSlips(null)} confirmClose="Discard these packing lists? Nothing has been loaded yet.">
       <div style={{display:"grid",gap:14}}>
         <div style={{fontSize:12,color:C.textMid}}>Check each line. Amber lines need a look. Nothing is saved until you press Load. Slips may print the old or the new part number; the match uses both plus the description.</div>
+        {numDiffs.map(d=><div key={d.field} style={{background:C.warnBg,border:`1.5px solid ${C.warnBdr}`,borderRadius:8,padding:12,fontSize:13,color:C.warnText,display:"grid",gap:8}}>
+          <div style={{fontWeight:800}}>{d.next?`${d.cur?`Change the ${d.label.replace("Quote","quote")} from ${d.cur} to ${d.next}?`:`Set the ${d.label.replace("Quote","quote")} to ${d.next}?`}`:`⚠ These slips print different ${d.label.replace("Quote","quote")}s. Check that they belong to the same order.`}</div>
+          <div style={{fontSize:12}}>This order has <b>{d.cur||"no number"}</b>. Read from the packing slip{Object.values(d.by).flat().length>1?"s":""} you are loading:
+            {Object.entries(d.by).map(([v,ss])=>ss.map((s,i)=><div key={v+i} style={{marginTop:3,overflowWrap:"anywhere"}}>• <b>{v}</b> on {s.listType||s.title||"packing slip"}{s.slipDate?`, dated ${s.slipDate}`:""} ({s.file})</div>))}
+          </div>
+          {d.next&&<>
+            <label><input type="radio" name={d.field} checked={numPick[d.field]==="change"} onChange={()=>setNumPick(p=>({...p,[d.field]:"change"}))}/> Yes, use {d.next} on this order{lps.some(l=>lpIsPrep(l.status))?` and ${lps.filter(l=>lpIsPrep(l.status)).map(l=>l.id).join(", ")}`:""}</label>
+            <label><input type="radio" name={d.field} checked={numPick[d.field]==="keep"} onChange={()=>setNumPick(p=>({...p,[d.field]:"keep"}))}/> No, keep {d.cur||"it blank"}</label>
+            {lps.some(l=>!lpIsPrep(l.status)&&l.status!=="Cancelled")&&<div style={{fontSize:12}}>{lps.filter(l=>!lpIsPrep(l.status)&&l.status!=="Cancelled").map(l=>`${l.id} is ${l.status}`).join(", ")} and keeps its number.</div>}
+          </>}
+        </div>)}
         {slips.map((s,si)=>s.error
           ?<div key={si} style={{background:C.redLight,border:`1px solid ${C.redBorder}`,borderRadius:6,padding:10,fontSize:12,color:C.red}}><b>{s.file}</b><br/>{s.error}</div>
           :<div key={si} style={{border:`1.5px solid ${C.border}`,borderRadius:8,padding:10}}>
@@ -5195,7 +5243,6 @@ function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actio
               <span style={{fontSize:11,color:C.textMid}}>Quote {s.quote||"?"}{s.slipDate?` · ${s.slipDate}`:""}{s.po?` · PO ${s.po}`:""}</span>
               <select value={s.listType} onChange={e=>upd(si,x=>({...x,listType:e.target.value}))} style={sel}><option value="">Packing list type…</option>{listNames.map(n=><option key={n}>{n}</option>)}</select>
             </div>
-            {order.quote_number&&s.quote&&order.quote_number!==s.quote&&<div style={{fontSize:12,color:C.amber,fontWeight:700,marginBottom:6}}>⚠ Slip quote number {s.quote} does not match this order ({order.quote_number}).</div>}
             {s.lines.map((l,li)=>{
               const cands=l.candidates.map(id=>parts.find(p=>p.id===id)).filter(Boolean);
               const rest=parts.filter(p=>isActive(p)&&!l.candidates.includes(p.id));
@@ -5321,6 +5368,9 @@ function OrderLpPanel({ order, lps, actions, disabled, packingCount=0, onOpenLp 
 function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customers, orderLines, maintLines, vesselModels, controlLines, maintKits, kitLines, parts, actions, onClose, onOpenLp }) {
   const [f,setF]=useState({order_type:order.order_type||"manufacturing",customer_id:order.customer_id||"",quote_number:order.quote_number||"",po_number:order.po_number||"",project_name:order.project_name||"",notes:order.notes||"",status:order.status||"Open",ship_date:order.ship_date||""});
   const [busy,run]=useRun();
+  // Loading slips can change these on the order while this window is open; show the new value, don't save the old one back.
+  useEffect(()=>{ setF(p=>({...p,quote_number:order.quote_number||""})); },[order.quote_number]);
+  useEffect(()=>{ setF(p=>({...p,po_number:order.po_number||""})); },[order.po_number]);
   const set=(k)=>(e)=>setF(p=>({...p,[k]:e.target.value}));
   const isMaint=(order.order_type||"manufacturing")==="maintenance";
   const dirty=["order_type","customer_id","quote_number","po_number","project_name","notes","status","ship_date"].some(k=>(f[k]||"")!==(order[k]||(k==="status"?"Open":k==="order_type"?"manufacturing":"")));
@@ -5411,7 +5461,7 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
         </div>
         <div style={{fontSize:11,color:C.textLight,textAlign:"right"}}>This button saves the fields above. {isMaint?"Purchase order lines":"Vessel lines"} below save as soon as you add or change them.</div>
       </div>
-      <OrderPackingPanel order={order} packingLines={packingLines||[]} parts={parts} packingSlipTypes={packingSlipTypes||[]} actions={actions} pdfs={pdfs} onPdfsChanged={()=>setPdfTick(t=>t+1)}/>
+      <OrderPackingPanel order={order} packingLines={packingLines||[]} parts={parts} packingSlipTypes={packingSlipTypes||[]} actions={actions} lps={(lps||[]).filter(l=>l.order_id===order.id)} pdfs={pdfs} onPdfsChanged={()=>setPdfTick(t=>t+1)}/>
       <OrderLpPanel order={order} lps={lps||[]} actions={actions} onOpenLp={onOpenLp} packingCount={(packingLines||[]).filter(l=>l.order_id===order.id).length} disabled={(order.status||"Open")!=="Open"}/>
       {subChoices.length>0&&<div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
         <Btn variant="outline" disabled={busy} onClick={()=>setSubOpen(true)}>⇄ Substitute a part</Btn>
