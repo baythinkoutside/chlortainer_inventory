@@ -2096,6 +2096,22 @@ function lpAvailability(lp, lps, parts, ctx={}){
   return {byIdx,summary,shipDate:myShip.date};
 }
 // Date boxes report half-typed years (0002-01-05), so check before saving.
+// Parts are selected on Thursdays and ship the same day or Friday, whenever possible. This only advises; any date can be saved.
+function thursdayPlan(d){
+  if(!d||!shipDateOk(d)) return null;
+  const at=n=>{ const x=new Date(d+"T00:00:00Z"); x.setUTCDate(x.getUTCDate()+n); return x.toISOString().slice(0,10); };
+  const day=new Date(d+"T00:00:00Z").getUTCDay();          // 0 = Sunday … 4 = Thursday, 5 = Friday
+  if(day===4) return {ok:true,select:d};
+  if(day===5) return {ok:true,select:at(-1)};
+  const back=(day-5+7)%7;                                  // the Friday before
+  return {ok:false,day:["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"][day],ship:at(-back),select:at(-back-1)};
+}
+function ShipDayNote({ date }){
+  const p=thursdayPlan(date); if(!p) return null;
+  const f=x=>new Date(x+"T00:00:00").toLocaleDateString(undefined,{weekday:"long",month:"short",day:"numeric"});
+  return p.ok?<div style={{fontSize:12,color:C.textMid,marginTop:4}}>Select parts {f(p.select)}{p.select===date?", ship the same day":""}</div>
+    :<div style={{fontSize:12,color:C.warnText,fontWeight:700,marginTop:4}}>⚠ This is a {p.day}. Parts are selected on Thursday and ship that day or Friday. To ship before then, use {f(p.ship)}.</div>;
+}
 const shipDateOk=d=>!d||(d>="2020-01-01"&&d<="2099-12-31");
 const fmtShort=d=>d?new Date(d+"T12:00:00").toLocaleDateString(undefined,{month:"short",day:"numeric"}):"";
 // Small one-line stock status for a pick/LP line.
@@ -4374,6 +4390,7 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
 
       {order&&status!=="Cancelled"&&<div>
         <Input label="Ship date" type="date" value={shipDate} onChange={e=>setShipDate(e.target.value)} onBlur={saveShipDate}/>
+        {isPending&&<ShipDayNote date={shipDate}/>}
         <div style={{fontSize:12,color:C.textMid,marginTop:4}}>Applies to every packing slip on this license plate{otherLps>0?`, and to the ${otherLps} other license plate${otherLps>1?"s":""} on order ${order.id}`:""}.</div>
       </div>}
 
@@ -5688,7 +5705,7 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
         </div>
         <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:10}}>
           <Input label="Project name" value={f.project_name} onChange={set("project_name")}/>
-          <Input label="Ship date (all packing slips)" type="date" value={f.ship_date} onChange={set("ship_date")}/>
+          <div><Input label="Ship date (all packing slips)" type="date" value={f.ship_date} onChange={set("ship_date")}/>{f.status==="Open"&&<ShipDayNote date={f.ship_date}/>}</div>
         </div>
         <Input label="Notes" value={f.notes} onChange={set("notes")}/>
         <Sel label="Order status" value={f.status} onChange={set("status")}><option>Open</option><option>Closed</option><option>Cancelled</option></Sel>
@@ -5948,7 +5965,7 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
               :orderType==="maintenance"&&hasVesselList?"⚠ Loose Parts and Main Parts normally belong to a Manufacturing order."
               :!hdr.orderType?"Set to Manufacturing because this import has Loose or Main Parts.":""}</div>
           <div style={g2}><Input label="Quote number" value={hdr.quote} onChange={setH("quote")}/><Input label="Customer P.O. number" value={hdr.po} onChange={setH("po")}/></div>
-          <div style={g2}><Input label="Project name" value={hdr.projectName} onChange={setH("projectName")}/><Input label="Ship date" type="date" value={hdr.shipDate} onChange={setH("shipDate")}/></div>
+          <div style={g2}><Input label="Project name" value={hdr.projectName} onChange={setH("projectName")}/><div><Input label="Ship date" type="date" value={hdr.shipDate} onChange={setH("shipDate")}/><ShipDayNote date={hdr.shipDate}/></div></div>
           {(!hdr.shipDate||hdr.shipDate<localToday())&&<div style={{fontSize:12,color:C.amber,fontWeight:700}}>⚠ {hdr.shipDate?"This ship date has passed. Slips often print the date they were made.":"No ship date."} Enter the real ship date; it sets when the parts are needed.</div>}
           <Input label="Notes" value={hdr.notes} onChange={setH("notes")}/>
         </div>
