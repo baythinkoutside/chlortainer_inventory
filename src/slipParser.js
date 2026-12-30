@@ -123,6 +123,13 @@ export function similarity(a, b) {
 }
 
 // Match one printed number + description to parts. Slips may print the old OR the new number.
+// A part whose description says "alternate to CT-xxxx" is only the fallback, so point at the main part.
+const alternateFlag = (parts, pick) => {
+  const id = (pick?.description || "").match(/alternate to (CT-[A-Z0-9-]+)/i)?.[1]?.toUpperCase();
+  const main = id && parts.find(p => p.id === id);
+  return main ? [`${pick.id} is the alternate to ${main.id} (${main.stock || 0} in stock). Choose ${main.id} unless the alternate is really wanted.`] : [];
+};
+
 export function matchPart(parts, no, desc) {
   const n = String(no).toUpperCase();
   const hits = parts.filter(p =>
@@ -144,6 +151,7 @@ export function matchPart(parts, no, desc) {
     scored.push(...guess);
     flags.push("Part number not found. Pick the part or skip the line.");
   }
+  flags.push(...alternateFlag(parts, pick));
   return { candidates: scored, pick, flags };
 }
 
@@ -177,5 +185,6 @@ export function matchPartScheme(parts, no, desc, scheme) {
   }
   const guess = primary.length ? [] : parts.map(p => ({ part: p, score: score(p) })).filter(x => x.score >= 0.6).sort((a, b) => b.score - a.score).slice(0, 4);
   const candidates = [...primary, ...other, ...guess].filter((c, i, a) => a.findIndex(x => x.part.id === c.part.id) === i);
+  flags.push(...alternateFlag(parts, pick));
   return { candidates, pick, flags, notes, hit };
 }
