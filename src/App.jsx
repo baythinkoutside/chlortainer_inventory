@@ -663,7 +663,7 @@ function useData() {
       // Every PDF is kept in the order's folder; source_pdf_path points at the first one.
       let firstPath=null; const notSaved=[];
       for(const L of d.lists){
-        const path=`${id}/${L.file.name.replace(/[^\w.\- ]+/g,"_")}`;
+        const path=orderPdfPath(id,L.file.name);
         const {error}=await _sb.storage.from("sales-orders").upload(path,L.file,{contentType:"application/pdf",upsert:true});
         if(error) notSaved.push(L.file.name); else if(!firstPath) firstPath=path;
       }
@@ -700,6 +700,11 @@ function useData() {
     setCustomers(prev=>[...prev.filter(c=>c.id!==data.id),data].sort((a,b)=>a.name.localeCompare(b.name)));
     await logAudit(isNew?"customer_add":"customer_reuse","customer",data.id,{name:data.name,source:"sales_order_import"});
     return {customer:data,isNew};
+  }
+  async function uploadOrderPdf(orderId,file){
+    const {error}=await _sb.storage.from("sales-orders").upload(orderPdfPath(orderId,file.name),file,{contentType:"application/pdf",upsert:true});
+    if(error) throw new Error(error.message);
+    await logAudit("order_pdf_save","order",orderId,{file:file.name});
   }
   // All the PDFs saved with an order (an import can hold its Loose, Main and Spare lists).
   async function listSalesOrderPdfs(orderId){
@@ -1341,7 +1346,7 @@ function useData() {
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
     loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,setShipsDirect,setStockedAt,setFabStock,moveFabStock,allFabricators:fabricators,movePart,movePartsBulk,recordBinLabelPrint,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,updatePartDescription,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
       saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,assemblyLinesFor:(id)=>asmLines.filter(l=>l.assembly_part_id===id),updateListType,
-      createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,listSalesOrderPdfs,removeOpenMaintLines,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
+      createOrder,updateOrder,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,listSalesOrderPdfs,uploadOrderPdf,removeOpenMaintLines,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,substitutePart,queueItemLabels,updateLabelQueue,removeLabelQueue}};
 }
 
@@ -5052,6 +5057,8 @@ function MaintenanceLines({ order, lines, parts, maintKits, kitLines, actions })
   </div>;
 }
 
+// Where an order's PDF is stored. A packing list finds its PDF by its source file name.
+const orderPdfPath=(orderId,name)=>`${orderId}/${(name||"").replace(/[^\w.\- ]+/g,"_")}`;
 // Loose and Main lists only come with vessel jobs. Spare Parts can be a vessel job or a customer's own order.
 const isVesselList=t=>/^(loose|main) parts$/i.test((t||"").trim());
 async function readSlipPdf(file){
@@ -5066,7 +5073,7 @@ async function readSlipPdf(file){
   return parseSlip(items);
 }
 
-function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actions }) {
+function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actions, pdfs=null, onPdfsChanged }) {
   const isPhone=useIsPhone();
   const [busy,run]=useRun();
   const [slips,setSlips]=useState(null);     // review state: [{file,title,quote,slipDate,po,listType,error,lines:[...]}]
@@ -5086,7 +5093,7 @@ function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actio
       try{
         const r=await readSlipPdf(f);
         if(r.error){ out.push({file:f.name,error:r.error,lines:[]}); continue; }
-        out.push({file:f.name,title:r.title,quote:r.quote,slipDate:r.slipDate,po:r.po,listType:guessListType(r.title,listNames),
+        out.push({file:f.name,pdf:f,title:r.title,quote:r.quote,slipDate:r.slipDate,po:r.po,listType:guessListType(r.title,listNames),
           lines:r.lines.map((l,k)=>{
             const m=matchPart(parts,l.no,l.desc);
             const flags=[...m.flags]; if(l.qty==null) flags.push("No quantity found. Type it in, or skip the line.");
@@ -5111,13 +5118,33 @@ function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actio
   const goodSlips=(slips||[]).filter(s=>!s.error);
 
   async function saveAll(){
+    const notKept=[];
     for(const s of goodSlips){
       const had=mine.some(l=>l.list_type===s.listType);
       if(had&&!window.confirm(`"${s.listType}" is already loaded for this order. Replace it with ${s.file}?`)) continue;
       await actions.savePackingList(order.id,s.listType,s.lines.filter(l=>l.include),{slipDate:(()=>{const m=(s.slipDate||"").match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/);return m?`${m[3]}-${m[1].padStart(2,"0")}-${m[2].padStart(2,"0")}`:null;})(),file:s.file});
+      try{ await actions.uploadOrderPdf(order.id,s.pdf); }catch{ notKept.push(s.file); }
     }
+    onPdfsChanged?.();
     const vesselOnMaint=order.order_type==="maintenance"&&goodSlips.some(s=>isVesselList(s.listType));
-    setMsg({ok:true,text:`Loaded ${goodSlips.length} packing list${goodSlips.length>1?"s":""}. If this order already has a license plate, open it and tap Update from order.${vesselOnMaint?" This order is set to Maintenance; if it's a vessel job, change Order type to Manufacturing.":""}`}); setSlips(null);
+    setMsg({ok:true,text:`Loaded ${goodSlips.length} packing list${goodSlips.length>1?"s":""}. If this order already has a license plate, open it and tap Update from order.${vesselOnMaint?" This order is set to Maintenance; if it's a vessel job, change Order type to Manufacturing.":""}${notKept.length?` ⚠ The lines loaded, but this PDF could not be saved: ${notKept.join(", ")}. Use Attach missing PDF(s) to try again.`:""}`}); setSlips(null);
+  }
+  // Each list's saved PDF, found by file name. pdfs is null until the order's folder has been read.
+  const pdfOf=g=>{ const src=g.rows[0].source_file; return src&&pdfs?pdfs.find(d=>d.path===orderPdfPath(order.id,src))||null:null; };
+  const missing=pdfs?groups.filter(g=>g.rows[0].source_file&&!pdfOf(g)):[];
+  // Saves PDFs for lists that are already loaded. The lines are not read again or changed.
+  async function onAttach(e){
+    const files=[...(e.target.files||[])]; e.target.value=""; if(!files.length) return;
+    const ok=[],bad=[];
+    await run(async()=>{
+      for(const f of files){
+        const g=missing.find(x=>orderPdfPath(order.id,x.rows[0].source_file)===orderPdfPath(order.id,f.name));
+        if(!g){ bad.push(f.name); continue; }
+        await actions.uploadOrderPdf(order.id,f); ok.push(g.n);
+      }
+    });
+    onPdfsChanged?.();
+    setMsg({ok:bad.length===0,text:`${ok.length?`Attached: ${ok.join(", ")}. The loaded lines did not change. `:""}${bad.length?`Not attached: ${bad.join(", ")}. The file name must match a list that is missing its PDF.`:""}`});
   }
   const sel={fontSize:12,padding:"4px 6px",border:`1px solid ${C.border}`,borderRadius:4,maxWidth:"100%"};
   return <div style={{border:`1.5px solid ${C.border}`,borderRadius:8,padding:12,background:C.white}}>
@@ -5130,8 +5157,16 @@ function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actio
         {reading?"Reading…":"Upload slip PDF(s)"}<input type="file" accept="application/pdf,.pdf" multiple disabled={reading} onChange={onFiles} style={{display:"none"}}/>
       </label>
     </div>
-    {groups.map(g=><div key={g.n} style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:8,fontSize:12,borderTop:`1px solid ${C.border}`,paddingTop:6}}>
+    {missing.length>0&&<div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap",marginTop:8,background:C.warnBg,border:`1px solid ${C.warnBdr}`,borderRadius:6,padding:"8px 10px",fontSize:12,color:C.warnText}}>
+      <span style={{flex:"1 1 220px"}}>No PDF saved for {missing.map(g=>g.n).join(" and ")}. Attach the original file{missing.length>1?"s":""} to view {missing.length>1?"them":"it"} here. The lines won't change.</span>
+      <label style={{display:"inline-block",padding:"5px 12px",borderRadius:6,border:`1.5px solid ${C.navy}`,background:C.white,color:C.navy,fontWeight:700,cursor:busy?"wait":"pointer"}}>
+        📎 Attach missing PDF(s)<input type="file" accept="application/pdf,.pdf" multiple disabled={busy} onChange={onAttach} style={{display:"none"}}/>
+      </label>
+    </div>}
+    {groups.map(g=><div key={g.n} style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,marginTop:8,fontSize:12,borderTop:`1px solid ${C.border}`,paddingTop:6}}>
       <span><b>{g.n}</b> · {g.rows.length} lines{order.ship_date?` · ships ${fmtDate(order.ship_date)}`:""}{g.rows[0].slip_date?` · QuickBooks slip dated ${fmtDate(g.rows[0].slip_date)}`:""}{g.rows[0].source_file?` · ${g.rows[0].source_file}`:""}</span>
+      <span style={{flex:1}}/>
+      {pdfOf(g)&&<button disabled={busy} onClick={()=>run(async()=>{const u=await actions.getSalesOrderPdfUrl(pdfOf(g).path);window.open(u,"_blank","noopener");})} style={{border:`1px solid ${C.navy}`,background:C.white,color:C.navy,borderRadius:4,padding:"2px 8px",fontSize:12,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>📄 View PDF</button>}
       <button disabled={busy} onClick={()=>{if(window.confirm(`Remove the ${g.n} packing list from this order?`))run(()=>actions.deletePackingList(order.id,g.n));}} style={{border:`1px solid ${C.redBorder}`,background:C.white,color:C.red,borderRadius:4,padding:"2px 8px",fontSize:12,cursor:"pointer"}}>Remove</button>
     </div>)}
     {msg&&<div style={{marginTop:8,fontSize:12,fontWeight:600,color:msg.ok?C.greenText:C.red}}>{msg.text}</div>}
@@ -5287,10 +5322,18 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
   const [removeOldPick,setRemoveOld]=useState(null);
   const removeOld=removeOldPick??hasPacking;
   // Saved PDFs. Falls back to the one stored on the order if the folder can't be listed.
-  const [pdfs,setPdfs]=useState([]);
-  useEffect(()=>{ let on=true; setPdfs([]); if(order.source_pdf_path) actions.listSalesOrderPdfs(order.id).then(v=>{ if(on) setPdfs(v); }).catch(()=>{}); return()=>{on=false;}; },[order.id,order.source_pdf_path]);
-  const pdfList=pdfs.length?pdfs:(order.source_pdf_path?[{name:"",path:order.source_pdf_path}]:[]);
-  const pdfLabel=n=>pdfList.length>1?(packingSlipTypes||[]).map(t=>t.name).find(t=>n.toLowerCase().includes(t.toLowerCase()))||n:"Sales order PDF";
+  const [pdfs,setPdfs]=useState(null);
+  const [pdfTick,setPdfTick]=useState(0);
+  useEffect(()=>{ let on=true; actions.listSalesOrderPdfs(order.id).then(v=>{ if(on) setPdfs(v); }).catch(()=>{}); return()=>{on=false;}; },[order.id,pdfTick]);
+  const pdfList=pdfs||(order.source_pdf_path?[{name:"",path:order.source_pdf_path}]:[]);
+  // A PDF that no loaded packing list came from is an earlier version that has since been replaced.
+  const pdfLabel=d=>{
+    const l=(packingLines||[]).find(x=>x.order_id===order.id&&x.source_file&&orderPdfPath(order.id,x.source_file)===d.path);
+    if(l) return l.list_type;
+    if(!pdfs||!(packingLines||[]).some(x=>x.order_id===order.id)) return "Sales order PDF";
+    const t=(packingSlipTypes||[]).map(x=>x.name).find(x=>d.name.toLowerCase().includes(x.toLowerCase()));
+    return `Old PDF, replaced${t?` (${t})`:""}`;
+  };
   const [subOpen,setSubOpen]=useState(false);
   const [subMsg,setSubMsg]=useState("");
   const subChoices=[...new Set([
@@ -5320,7 +5363,7 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
         <Badge color={isMaint?"navy":"blue"}>{isMaint?"Maintenance PO":"Manufacturing"}</Badge>
         <span style={{fontSize:11,color:C.textLight}}>Created {fmtDate((order.created_at||"").slice(0,10))}</span>
         {order.part_numbering==="old"&&<Badge color="amber">PDF used old part numbers</Badge>}
-        {pdfList.map(d=><button key={d.path} title={d.name} onClick={()=>run(async()=>{const u=await actions.getSalesOrderPdfUrl(d.path);window.open(u,"_blank","noopener");})} style={{border:`1px solid ${C.navy}`,background:C.white,color:C.navy,borderRadius:5,padding:"3px 10px",fontSize:12,fontWeight:700,cursor:"pointer"}}>📄 {pdfLabel(d.name)}</button>)}
+        {pdfList.map(d=><button key={d.path} title={d.name} onClick={()=>run(async()=>{const u=await actions.getSalesOrderPdfUrl(d.path);window.open(u,"_blank","noopener");})} style={{border:`1px solid ${C.navy}`,background:C.white,color:C.navy,borderRadius:5,padding:"3px 10px",fontSize:12,fontWeight:700,cursor:"pointer"}}>📄 {pdfLabel(d)}</button>)}
       </div>
       {(order.ship_to_name||order.ship_to_address)&&<div style={{fontSize:12,color:C.textMid,background:C.offWhite,borderRadius:8,padding:"8px 12px"}}>
         <b style={{color:C.navy}}>Ship to:</b> {[order.ship_to_name,order.ship_to_attn&&`Attn: ${order.ship_to_attn}`,order.ship_to_address,[order.ship_to_city,[order.ship_to_state,order.ship_to_zip].filter(Boolean).join(" ")].filter(Boolean).join(", "),order.ship_to_phone].filter(Boolean).join(" · ")}
@@ -5354,7 +5397,7 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
         </div>
         <div style={{fontSize:11,color:C.textLight,textAlign:"right"}}>This button saves the fields above. {isMaint?"Purchase order lines":"Vessel lines"} below save as soon as you add or change them.</div>
       </div>
-      <OrderPackingPanel order={order} packingLines={packingLines||[]} parts={parts} packingSlipTypes={packingSlipTypes||[]} actions={actions}/>
+      <OrderPackingPanel order={order} packingLines={packingLines||[]} parts={parts} packingSlipTypes={packingSlipTypes||[]} actions={actions} pdfs={pdfs} onPdfsChanged={()=>setPdfTick(t=>t+1)}/>
       <OrderLpPanel order={order} lps={lps||[]} actions={actions} onOpenLp={onOpenLp} packingCount={(packingLines||[]).filter(l=>l.order_id===order.id).length} disabled={(order.status||"Open")!=="Open"}/>
       {subChoices.length>0&&<div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
         <Btn variant="outline" disabled={busy} onClick={()=>setSubOpen(true)}>⇄ Substitute a part</Btn>
@@ -6594,7 +6637,7 @@ function AuditLogTab() {
     lp_create:"LP Created",lp_status:"LP Status",barcode_add:"Barcode Added",barcode_remove:"Barcode Removed",
     order_create:"Order Created",order_edit:"Order Edited",order_delete:"Order Deleted",
     order_line_add:"Vessel Added",order_line_edit:"Vessel Line Edited",order_line_delete:"Vessel Line Removed",
-    part_substitute:"Part Substituted",maint_line_add:"Maint. Line Added",maint_line_edit:"Maint. Line Edited",maint_line_delete:"Maint. Line Removed",
+    part_substitute:"Part Substituted",order_pdf_save:"Order PDF Saved",maint_line_add:"Maint. Line Added",maint_line_edit:"Maint. Line Edited",maint_line_delete:"Maint. Line Removed",
     vessel_model_add:"Vessel Model Added",vessel_model_edit:"Vessel Model Edited",vessel_model_delete:"Vessel Model Deleted",
     control_line_save:"Control List Line",control_line_delete:"Control List Line Removed",
     kit_add:"Kit Added",kit_edit:"Kit Edited",kit_delete:"Kit Deleted",kit_line_save:"Kit Line",kit_line_delete:"Kit Line Removed",
