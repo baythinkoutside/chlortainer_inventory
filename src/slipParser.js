@@ -2,6 +2,7 @@
 // Items: [{str, x, y, page}] (PDF coordinates; y grows upward). Nothing here touches the DOM or Supabase.
 
 const ROW_TOL = 2.5;
+const QTY = /^\d+(\.\d+)?\s*('|ft\.?|fl\.?\s*oz\.?|oz\.?|ea\.?)?$/i;   // 4, 20', 2 fl oz.
 
 function clusterRows(items) {
   const sorted = [...items].filter(i => i.str && i.str.trim()).sort((a, b) => a.page - b.page || b.y - a.y || a.x - b.x);
@@ -11,8 +12,20 @@ function clusterRows(items) {
     if (last && last.page === it.page && Math.abs(last.y - it.y) <= ROW_TOL) last.items.push(it);
     else rows.push({ page: it.page, y: it.y, items: [it] });
   }
-  rows.forEach(r => r.items.sort((a, b) => a.x - b.x));
+  rows.forEach(r => { r.items.sort((a, b) => a.x - b.x); r.items = joinTouching(r.items); });
   return rows;
+}
+// Some PDFs split one word into touching pieces ("2" + "0'", "3014" + "J"). Put them back together.
+// w (the piece's width) is needed to tell; without it nothing is joined.
+function joinTouching(items) {
+  const out = [];
+  for (const it of items) {
+    const p = out[out.length - 1], gap = p && p.w ? it.x - (p.x + p.w) : null;
+    if (gap !== null && gap > -2 && gap < 0.8 && !/\s$/.test(p.str) && !/^\s/.test(it.str)) {
+      out[out.length - 1] = { ...p, str: p.str + it.str, w: it.x + (it.w || 0) - p.x };
+    } else out.push(it);
+  }
+  return out;
 }
 const rowText = (r, pred = () => true) => r.items.filter(pred).map(i => i.str.trim()).join(" ").replace(/\s+/g, " ").trim();
 
@@ -47,7 +60,7 @@ export function parseSlip(items) {
     const r = rows[k];
     if (/Shipping Discrepancies/i.test(rowText(r))) break;
     const desc = rowText(r, i => i.x < qtyMin);
-    r.items.filter(i => i.x >= qtyMin && i.x <= qtyMax && /^\d+(\.\d+)?$/.test(i.str.trim()))
+    r.items.filter(i => i.x >= qtyMin && i.x <= qtyMax && QTY.test(i.str.trim()))
       .forEach(i => qtys.push({ y: r.y, page: r.page, val: parseFloat(i.str) }));
     const m = desc.match(/^(\d{4}[A-Z]?)(?:\s*[-–]\s*|\s+)(.*)$/);
     if (m) lines.push({ no: m[1], desc: m[2].trim(), y: r.y, page: r.page, qty: null, row: lines.length + 1 });
