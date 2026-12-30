@@ -5214,10 +5214,10 @@ function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actio
         if(r.error){ out.push({file:f.name,error:r.error,lines:[]}); continue; }
         out.push({file:f.name,pdf:f,title:r.title,quote:r.quote,slipDate:r.slipDate,po:r.po,listType:guessListType(r.title,listNames),
           lines:r.lines.map((l,k)=>{
-            const m=matchPart(parts,l.no,l.desc);
+            const m=matchSlipLine(parts,l,()=>matchPart(parts,l.no,l.desc));
             const q=slipQty(l,m.pick);
             const flags=[...m.flags,...q.flags]; if(l.qty==null) flags.push("No quantity found. Type it in, or skip the line.");
-            return {id:k,no:l.no,desc:l.desc,qty:q.qty,partId:m.pick?.id||"",candidates:m.candidates.map(c=>c.part.id),flags,include:true};
+            return {id:k,no:l.no,unread:!!l.unread,desc:l.desc,qty:q.qty,partId:m.pick?.id||"",candidates:m.candidates.map(c=>c.part.id),flags,include:true};
           })});
       }catch(err){ out.push({file:f.name,error:"Could not read this file: "+(err.message||err),lines:[]}); }
     }
@@ -5231,7 +5231,7 @@ function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actio
     const p=[];
     if(!s.listType) p.push(`${s.file}: choose the packing list type.`);
     if((slips||[]).findIndex(x=>!x.error&&x.listType===s.listType)!==si&&s.listType) p.push(`${s.file}: another file in this upload is also "${s.listType}". Load one at a time.`);
-    s.lines.filter(l=>l.include).forEach(l=>{ if(!l.partId) p.push(`${s.file}: ${l.no} needs a part.`); if(!(+l.qty>0)) p.push(`${s.file}: ${l.no} needs a quantity above 0.`); });
+    s.lines.filter(l=>l.include).forEach(l=>{ if(!l.partId) p.push(`${s.file}: ${slipNo(l)} needs a part.`); if(!(+l.qty>0)) p.push(`${s.file}: ${slipNo(l)} needs a quantity above 0.`); });
     if(s.lines.filter(l=>l.include).length===0) p.push(`${s.file}: no lines selected.`);
     return p;
   });
@@ -5334,13 +5334,14 @@ function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actio
               <span style={{fontSize:11,color:C.textMid}}>Quote {s.quote||"?"}{s.slipDate?` · ${s.slipDate}`:""}{s.po?` · PO ${s.po}`:""}</span>
               <select value={s.listType} onChange={e=>upd(si,x=>({...x,listType:e.target.value}))} style={sel}><option value="">Packing list type…</option>{listNames.map(n=><option key={n}>{n}</option>)}</select>
             </div>
+            <UnreadNote lines={s.lines}/>
             {s.lines.map((l,li)=>{
               const cands=l.candidates.map(id=>parts.find(p=>p.id===id)).filter(Boolean);
               const rest=parts.filter(p=>isActive(p)&&!l.candidates.includes(p.id));
               const warn=l.flags.length>0;
               return <div key={l.id} style={{display:"grid",gridTemplateColumns:isPhone?"24px minmax(0,1fr) 64px":"24px minmax(0,1.2fr) 64px minmax(0,1.4fr)",gap:8,alignItems:"start",padding:"6px 4px",borderTop:`1px solid ${C.border}`,background:!l.include?"#f4f4f4":warn?"#FFF8E6":"transparent",opacity:l.include?1:.6}}>
                 <input type="checkbox" checked={l.include} onChange={e=>updLine(si,li,{include:e.target.checked})} style={{marginTop:4}}/>
-                <div style={{fontSize:12}}><b style={{fontFamily:"monospace"}}>{l.no}</b> {l.desc}{l.flags.map((f,k)=><div key={k} style={{color:C.amber,fontWeight:700,fontSize:11}}>⚠ {f}</div>)}</div>
+                <div style={{fontSize:12}}><b style={{fontFamily:"monospace",color:l.unread?C.red:undefined}}>{slipNo(l)}</b> {l.desc}{l.flags.map((f,k)=><div key={k} style={{color:C.amber,fontWeight:700,fontSize:11}}>⚠ {f}</div>)}</div>
                 <input type="number" min="0" value={l.qty} onChange={e=>updLine(si,li,{qty:e.target.value})} style={{...sel,width:60,fontFamily:"monospace"}}/>
                 <select value={l.partId} onChange={e=>updLine(si,li,{partId:e.target.value})} style={{...sel,...(isPhone?{gridColumn:"2 / -1",minHeight:40}:{})}}>
                   <option value="">Choose part…</option>
@@ -5592,6 +5593,17 @@ function projectFromFileName(name,quote){
   return s.replace(/\s+/g," ").trim();
 }
 // Slips list tubing by the section ("Kynar Tubing - 10' Section", qty 1) but stock is kept in feet.
+const UNREAD_FLAG="The app couldn't read this line's part number. Look at the PDF and choose the part, or untick the line.";
+const slipNo=l=>l.no||"Unreadable line";
+// A line whose number couldn't be read is never matched automatically; its description only suggests parts.
+function matchSlipLine(parts,l,match){
+  if(!l.unread) return match();
+  return {...matchPart(parts,"(unread)",(l.desc||"").replace(/^[\d\s-]+/,"")),pick:null,flags:[UNREAD_FLAG],notes:[],hit:null};
+}
+function UnreadNote({ lines }){
+  const n=lines.filter(l=>l.unread&&!l.partId&&l.include).length;
+  return n?<div style={{background:"#FFF0F2",border:`1px solid ${C.redBorder}`,borderRadius:6,padding:"8px 12px",margin:"0 0 8px",fontSize:13,fontWeight:700,color:C.red}}>⚠ {n} line{n>1?"s":""} on this slip couldn't be read. Choose the part{n>1?"s":""} before you load it.</div>:null;
+}
 function slipQty(l,part){
   if(l.qty==null) return {qty:"",flags:[]};
   const ft=part?.uom==="FT"&&+((l.desc||"").match(/(\d+(?:\.\d+)?)\s*(?:'|ft\b)\s*section/i)?.[1]||0);
@@ -5599,11 +5611,11 @@ function slipQty(l,part){
 }
 function matchSoLines(parsedLines,parts,scheme,prev){
   return parsedLines.map((l,k)=>{
-    const m=matchPartScheme(parts,l.no,l.desc,scheme);
+    const m=matchSlipLine(parts,l,()=>matchPartScheme(parts,l.no,l.desc,scheme));
     const old=prev?.[k];
     const q=slipQty(l,m.pick);
     const flags=[...m.flags,...q.flags]; if(l.qty==null) flags.push("No quantity found. Type it in, or skip the line.");
-    return {id:k,no:l.no,desc:l.desc,qty:old&&old.qty!==old.autoQty?old.qty:q.qty,autoQty:q.qty,include:old?old.include:true,
+    return {id:k,no:l.no,unread:!!l.unread,desc:l.desc,qty:old&&old.qty!==old.autoQty?old.qty:q.qty,autoQty:q.qty,include:old?old.include:true,
       partId:old?.manual?old.partId:(m.pick?.id||""),manual:!!old?.manual,
       candidates:m.candidates.map(c=>c.part.id),flags,notes:m.notes,hit:m.hit};
   });
@@ -5728,7 +5740,7 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
       if(!d.listType) problems.push(`${nm}choose the packing list type.`);
       else if(docs.findIndex(x=>x.listType===d.listType)!==n) problems.push(`${d.file.name}: another PDF here is also "${d.listType}". Change its type or remove it.`);
       if(incOf(d).length===0) problems.push(`${nm}no lines selected.`);
-      incOf(d).forEach(l=>{ if(!l.partId) problems.push(`${nm}${l.no} needs a part.`); if(!(+l.qty>0)) problems.push(`${nm}${l.no} needs a quantity above 0.`); });
+      incOf(d).forEach(l=>{ if(!l.partId) problems.push(`${nm}${slipNo(l)} needs a part.`); if(!(+l.qty>0)) problems.push(`${nm}${slipNo(l)} needs a quantity above 0.`); });
     });
   }
   // PDFs that may belong to a different order than the first one
@@ -5817,6 +5829,7 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
             {docs.length>1&&<Btn variant="outline" style={{padding:"6px 12px",fontSize:12}} onClick={()=>setDocs(ds=>ds.filter(x=>x.key!==d.key))}>Remove PDF</Btn>}
           </div>
           <div style={{fontWeight:800,fontSize:13,color:C.navy}}>Items <span style={{fontWeight:400,fontSize:11,color:C.textLight}}>· in PDF order · read as {useOld?"OLD":"NEW"} part numbers · amber lines need a look</span></div>
+          <UnreadNote lines={d.lines}/>
           {d.lines.map((l,i)=>{
             const p=parts.find(x=>x.id===l.partId);
             const cands=l.candidates.map(id=>parts.find(x=>x.id===id)).filter(Boolean);
@@ -5829,8 +5842,8 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
             return <div key={l.id} style={{display:"grid",gridTemplateColumns:isPhone?"24px minmax(0,1fr) 60px":"24px minmax(0,1.2fr) 60px minmax(0,1.5fr) 110px",gap:8,alignItems:"start",padding:"6px 4px",borderTop:`1px solid ${C.border}`,background:!l.include?"#f4f4f4":warn.length?"#FFF8E6":"transparent",opacity:l.include?1:.6}}>
               <input type="checkbox" checked={l.include} onChange={e=>updLine(d.key,i,{include:e.target.checked})} style={{marginTop:4}}/>
               <div style={{fontSize:12}}>
-                <b style={{fontFamily:"monospace"}}>{l.no}</b> {l.desc}
-                {p&&<div style={{fontFamily:"monospace",fontSize:11,color:C.navy,fontWeight:700}}>{l.no} → {p.id}</div>}
+                <b style={{fontFamily:"monospace",color:l.unread?C.red:undefined}}>{slipNo(l)}</b> {l.desc}
+                {p&&<div style={{fontFamily:"monospace",fontSize:11,color:C.navy,fontWeight:700}}>{l.no?`${l.no} → `:""}{p.id}</div>}
                 {warn.map((f,k)=><div key={k} style={{color:C.amber,fontWeight:700,fontSize:11}}>⚠ {f}</div>)}
                 {l.notes.map((n,k)=><div key={"n"+k} style={{color:C.textMid,fontSize:11}}>ⓘ {n}</div>)}
               </div>
