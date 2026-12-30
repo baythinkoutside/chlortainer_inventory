@@ -5084,7 +5084,7 @@ function JclReviewModal({ order, file, sheets, lines, packingLines, parts, vesse
   async function save(){
     const rows=vs.map((v,i)=>{ const cur=live[i];
       const vessel={vessel_no:i+1,vessel_type:v.vessel_type,hand:v.hand||null,condition:v.condition||"New",fabricator:(v.fabricator||"").trim()||null,tgo_po:(v.tgo_po||"").trim()||null,delivery:(v.delivery||"").trim()||null,jcl_source:v.source||null};
-      if(paint) vessel.paint_start_date=paint;
+      if(paint){ vessel.paint_start_date=paint; vessel.paint_source=null; }
       if(v.serial_no&&!cur?.serial_no) vessel.serial_no=v.serial_no;   // a serial already entered is never overwritten
       return {id:cur?.id,vessel}; });
     if(await run(()=>actions.saveJobControl(order.id,jcl,rows,dropExtra?extra.map(l=>l.id):[]))) onClose(true);
@@ -5115,7 +5115,7 @@ function JclReviewModal({ order, file, sheets, lines, packingLines, parts, vesse
       {extra.length>0&&<div style={{background:C.warnBg,border:`1px solid ${C.warnBdr}`,borderRadius:6,padding:"8px 12px",fontSize:13,color:C.warnText}}>This order has {extra.length} more vessel line{extra.length>1?"s":""} than the list: {extra.map(l=>vesselTitle(l,vesselModels)+(l.serial_no?` (${l.serial_no})`:"")).join("; ")}.
         <label style={{display:"block",marginTop:6}}><input type="checkbox" checked={dropExtra} onChange={e=>setDropExtra(e.target.checked)}/> Remove {extra.length>1?"them":"it"} when I save</label></div>}
       <div style={{maxWidth:280}}><Input label="Paint start for every vessel (optional)" type="date" value={paint} onChange={e=>setPaint(e.target.value)}/></div>
-      <div style={{fontSize:12,color:C.textMid,marginTop:-8}}>The Job Control List doesn't give a paint date. {paint?"":"Left blank, dates already on the vessels stay, and vessels without one use the order's ship date."}</div>
+      <div style={{fontSize:12,color:C.textMid,marginTop:-8}}>The paint date comes from the WBS, so you can leave this blank. {paint?"":"Dates already on the vessels stay."}</div>
       <div><div style={{fontWeight:800,fontSize:13,color:C.navy,marginBottom:6}}>Parts check</div><JclCompare jcl={jcl} packingLines={packingLines} parts={parts}/></div>
       {problems.map(x=><div key={x} style={{fontSize:12,color:C.red,fontWeight:700}}>• {x}</div>)}
       <div style={{display:"flex",gap:8,justifyContent:"flex-end"}}><Btn variant="outline" onClick={()=>onClose(false)}>Cancel</Btn><Btn disabled={busy||problems.length>0} onClick={save}>{busy?"Saving…":`Save ${vs.length} vessel${vs.length===1?"":"s"}`}</Btn></div>
@@ -5151,6 +5151,8 @@ function VesselLines({ order, lines, vesselModels, loadedLists=[], packingLines=
     </div>
     {review&&<JclReviewModal order={order} file={review.file} sheets={review.sheets} lines={lines} packingLines={packingLines} parts={parts} vesselModels={vesselModels} actions={actions} onClose={()=>setReview(null)}/>}
     {lines.length===0&&<div style={{fontSize:12,color:C.textLight,padding:"8px 0"}}>No vessels on this order yet.</div>}
+    {(()=>{ const first=lines.filter(l=>l.paint_start_date&&!["Shipped","Cancelled"].includes(l.status)).map(l=>l.paint_start_date).sort()[0];
+      return first&&order.ship_date&&order.ship_date>=first&&(order.status||"Open")==="Open"?<div style={{background:C.warnBg,border:`1px solid ${C.warnBdr}`,borderRadius:6,padding:"8px 12px",marginBottom:10,fontSize:13,color:C.warnText}}><b>⚠ The parts ship too late for paint.</b> Ship date is {fmtDate(order.ship_date)}, and paint starts {fmtDate(first)}. Replenishment uses the paint date. Change the ship date if the parts should leave sooner.</div>:null; })()}
     {[...lines].sort(byVesselNo).map((ol,n)=>{
       const firm=FIRM_STATUSES.includes(ol.status);
       const next=nextOf(ol.status);
@@ -5172,7 +5174,8 @@ function VesselLines({ order, lines, vesselModels, loadedLists=[], packingLines=
           </Field>
           <Field label="Paint start (planned)">
             <input aria-label={`Vessel ${n+1} paint start`} key={ol.id+":p"+ol.paint_start_date} type="date" defaultValue={ol.paint_start_date||""} style={inputStyle}
-              onBlur={e=>{const v=e.target.value||null; if(v!==(ol.paint_start_date||null))run(()=>actions.updateOrderLine(ol,{paint_start_date:v}));}}/>
+              onBlur={e=>{const v=e.target.value||null; if(v!==(ol.paint_start_date||null))run(()=>actions.updateOrderLine(ol,{paint_start_date:v,paint_source:null}));}}/>
+            {ol.paint_start_date&&<div style={{fontSize:11,color:C.textMid,marginTop:3}}>{ol.paint_source?`From ${ol.paint_source}`:"Entered by hand"}</div>}
           </Field>
           <Field label="Hand">
             <select value={ol.hand||""} disabled={busy} style={inputStyle} onChange={e=>run(()=>actions.updateOrderLine(ol,{hand:e.target.value||null}))}><option value="">Not given</option><option>LH</option><option>RH</option></select>
@@ -5185,7 +5188,9 @@ function VesselLines({ order, lines, vesselModels, loadedLists=[], packingLines=
         </div>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap",marginTop:10}}>
           <div style={{fontSize:11,color:C.textMid}}>
-            {!ol.paint_start_date&&!["Shipped","Cancelled"].includes(ol.status)&&<div style={{color:C.warnText,fontWeight:700,marginTop:2}}>⚠ Set the planned paint-start date. Until then, parts are dated from the order's ship date.</div>}
+            {ol.hydro_date&&<div>Hydro certs due {fmtDate(ol.hydro_date)} on the WBS</div>}
+            {ol.hydro_date&&ol.paint_start_date&&ol.paint_start_date<=ol.hydro_date&&<div style={{color:C.red,fontWeight:700,marginTop:2}}>⚠ Paint starts before the hydro certs are due. Check the WBS.</div>}
+            {!ol.paint_start_date&&!["Shipped","Cancelled"].includes(ol.status)&&<div style={{color:C.warnText,fontWeight:700,marginTop:2}}>⚠ No paint start yet. It comes from the WBS after the next approved sync, or you can enter it. Until then, parts are dated from the order's ship date.</div>}
           </div>
           {next&&<Btn variant="outline" style={{padding:"5px 12px",fontSize:12}} disabled={busy}
             onClick={()=>{if(next==="Shipped"&&!window.confirm("Mark this vessel as shipped? This changes the vessel only. Parts leave the forecast as they are picked, or when the order closes."))return; run(()=>actions.updateOrderLine(ol,{status:next}));}}>→ {next}</Btn>}
@@ -5196,7 +5201,7 @@ function VesselLines({ order, lines, vesselModels, loadedLists=[], packingLines=
       <div style={{fontSize:12,fontWeight:700,color:C.navy,marginBottom:4}}>+ Add vessels by hand</div>
       <div style={{fontSize:12,color:locked?C.warnText:C.textMid,fontWeight:locked?700:400,marginBottom:8}}>{locked
         ? "🔒 Load this order's packing slips first. Parts and quantities come only from them."
-        : `Packing slips loaded: ${loadedLists.join(", ")}. Load every slip this order needs first. Vessels set the need-by date, not the parts. An add-on order for missed parts doesn't need a vessel.`}</div>
+        : `Packing slips loaded: ${loadedLists.join(", ")}. Load every slip this order needs first. Vessels help set the need-by date, not the parts. An add-on order for missed parts doesn't need a vessel.`}</div>
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(130px,1fr))",gap:8,alignItems:"end"}}>
         <Sel value={add.vessel_type} disabled={locked} onChange={e=>setAdd(a=>({...a,vessel_type:e.target.value}))}>
           <option value="">Vessel type…</option>{VESSEL_TYPES.map(t=><option key={t}>{t}</option>)}
@@ -6953,7 +6958,7 @@ function AuditLogTab() {
     lp_create:"LP Created",lp_status:"LP Status",barcode_add:"Barcode Added",barcode_remove:"Barcode Removed",
     order_create:"Order Created",order_edit:"Order Edited",order_delete:"Order Deleted",
     order_line_add:"Vessel Added",order_line_edit:"Vessel Line Edited",order_line_delete:"Vessel Line Removed",
-    part_substitute:"Part Substituted",fabricator_edit:"Fabricator Edited",job_control_load:"Job Control List Loaded",order_pdf_save:"Order PDF Saved",order_pdf_delete:"Order PDF Deleted",maint_line_add:"Maint. Line Added",maint_line_edit:"Maint. Line Edited",maint_line_delete:"Maint. Line Removed",
+    part_substitute:"Part Substituted",fabricator_edit:"Fabricator Edited",job_control_load:"Job Control List Loaded",paint_from_wbs:"Paint Start From WBS",order_pdf_save:"Order PDF Saved",order_pdf_delete:"Order PDF Deleted",maint_line_add:"Maint. Line Added",maint_line_edit:"Maint. Line Edited",maint_line_delete:"Maint. Line Removed",
     vessel_model_add:"Vessel Model Added",vessel_model_edit:"Vessel Model Edited",vessel_model_delete:"Vessel Model Deleted",
     control_line_save:"Control List Line",control_line_delete:"Control List Line Removed",
     kit_add:"Kit Added",kit_edit:"Kit Edited",kit_delete:"Kit Deleted",kit_line_save:"Kit Line",kit_line_delete:"Kit Line Removed",
