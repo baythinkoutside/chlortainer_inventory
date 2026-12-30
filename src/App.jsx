@@ -574,7 +574,8 @@ function useData() {
     await logAudit("packing_list_delete","order",orderId,{list_type:listType});
     await fetchAll();
   }
-  // ── Build a shipment LP from an order: control list x units (manufacturing) or its part/kit lines (maintenance) ──
+  // ── Build a shipment LP from an order: its packing slips, or a maintenance order's part/kit lines ──
+  // Vessels on a manufacturing order never add parts: with no packing slip loaded there is nothing to build.
   function buildOrderLpItems(order, plOverride=null){
     const map=new Map(); const skipped=[];
     const add=(partId,qty,list)=>{
@@ -593,10 +594,6 @@ function useData() {
         if(l.line_type==="part") add(l.part_id,l.qty,"Maintenance Parts");
         else kitLines.filter(k=>k.kit_id===l.kit_id).forEach(k=>add(k.part_id,k.qty*(+l.qty||1),maintKits.find(m=>m.id===l.kit_id)?.name||"Kit"));
       });
-    } else {
-      orderLines.filter(l=>l.order_id===order.id&&l.status!=="Cancelled").forEach(l=>{
-        controlLines.filter(c=>c.vessel_model_id===l.vessel_model_id).forEach(c=>add(c.part_id,(+c.qty_per_unit)*(+l.units||1),c.list_type));
-      });
     }
     const order_of=t=>{const i=packingSlipTypes.findIndex(x=>x.name===t);return i<0?99:i;};
     // Packing-list types in the app's order; within a list, lines stay in packing-slip order.
@@ -608,7 +605,9 @@ function useData() {
   function lpOrderDiff(lp,items){
     const order=orders.find(o=>o.id===lp?.order_id);
     if(!order) return null;
-    const want=buildOrderLpItems(order).items;
+    const built=buildOrderLpItems(order), want=built.items;
+    // No packing slip loaded right now (e.g. one was removed to be reloaded): don't offer to empty the LP.
+    if(!built.fromPacking&&(order.order_type||"manufacturing")==="manufacturing") return null;
     const key=it=>`${it.list||""}|${it.partId}`;
     const cur=items||[];
     const added=[],changed=[],removed=[],keptPicked=[];
@@ -631,7 +630,7 @@ function useData() {
     const order=orders.find(o=>o.id===orderId);
     if(!order) throw new Error("Order not found.");
     const {items,skipped,fromPacking}=buildOrderLpItems(order);
-    if(items.length===0) throw new Error("Nothing to load: this order has no control-list lines (or no vessel/part lines yet).");
+    if(items.length===0) throw new Error((order.order_type||"manufacturing")==="manufacturing"?"Nothing to load yet. Upload this order's packing slips first; the license plate is built from them.":"Nothing to load: this order has no packing slip and no part lines yet.");
     const cust=customers.find(c=>c.id===order.customer_id);
     const id=await createLP({type:"Outbound",destination:[cust?.name,order.project_name].filter(Boolean).join(" - ")||order.id,status:"Open",quote_number:order.quote_number,po_number:order.po_number,customer_id:order.customer_id,order_id:order.id},items);
     await fetchAll();
@@ -1214,7 +1213,7 @@ function useData() {
     } finally { await fetchAll(); }
   }
   async function addOrderLine(f){
-    await dbRun(_sb.from("order_lines").insert({order_id:f.order_id,vessel_model_id:f.vessel_model_id,units:+f.units||1,paint_start_date:f.paint_start_date||null,ship_date:f.ship_date||null,status:f.status||"PO Signed",notes:f.notes||null}));
+    await dbRun(_sb.from("order_lines").insert({order_id:f.order_id,vessel_model_id:f.vessel_model_id,units:+f.units||1,paint_start_date:f.paint_start_date||null,ship_date:f.ship_date||null,status:f.status||"Lists Final",notes:f.notes||null}));
     await logAudit("order_line_add","order",f.order_id,{vessel_model_id:f.vessel_model_id,units:+f.units||1,paint_start_date:f.paint_start_date}); await fetchAll();
   }
   async function updateOrderLine(line,changes){
@@ -4845,6 +4844,7 @@ function ControlListsTab({ vesselModels, controlLines, maintKits, kitLines, asmL
     </div>
     {showImport&&<ControlListImportModal vesselModels={vesselModels} controlLines={controlLines} parts={parts} packingSlipTypes={packingSlipTypes} actions={actions} onClose={()=>setShowImport(false)}/>}
 
+    {view==="models"&&<div style={{fontSize:12,color:C.textMid,marginBottom:12}}>For reference. Orders, license plates and Replenishment take their parts only from each order's packing slips, not from these lists.</div>}
     {view==="models"&&<div style={{display:"flex",gap:18,flexWrap:"wrap",alignItems:"flex-start"}}>
       {pickList(vesselModels, m=>controlLines.filter(c=>c.vessel_model_id===m.id).length, modelId, setModelId, "New Vessel Model")}
       <div style={{flex:"3 1 360px",minWidth:0}}>
@@ -4899,7 +4899,7 @@ function NewOrderModal({ customers, actions, onClose, onCreated }) {
   return <Modal title="New Order" onClose={onClose}>
     <div style={{display:"grid",gap:12}}>
       <Sel label="Order type" value={f.order_type} onChange={set("order_type")}>
-        <option value="manufacturing">Manufacturing — vessel build (control lists)</option>
+        <option value="manufacturing">Manufacturing — vessel build (packing slips)</option>
         <option value="maintenance">Maintenance — customer purchase order (parts / kits)</option>
       </Sel>
       <Sel label="Customer" value={f.customer_id} onChange={set("customer_id")}>
@@ -4920,15 +4920,17 @@ function NewOrderModal({ customers, actions, onClose, onCreated }) {
   </Modal>;
 }
 
-function VesselLines({ order, lines, vesselModels, controlLines, actions }) {
+// Vessels set when an order's parts are needed and whether that demand is firm. They never set parts or
+// quantities; those come only from the packing slips, so vessels can be added once a slip is loaded.
+function VesselLines({ order, lines, vesselModels, loadedLists=[], actions }) {
   const [busy,run]=useRun();
   const [add,setAdd]=useState({vessel_model_id:"",units:1,paint_start_date:"",ship_date:""});
   const modelName=(id)=>vesselModels.find(m=>m.id===id)?.name||id;
+  const locked=loadedLists.length===0;
   const nextOf=(s)=>{const i=LINE_STATUSES.indexOf(s); return (i>=0&&i<LINE_STATUSES.indexOf("Shipped"))?LINE_STATUSES[i+1]:null;};
   return <div>
     {lines.length===0&&<div style={{fontSize:12,color:C.textLight,padding:"8px 0"}}>No vessels on this order yet.</div>}
     {lines.map(ol=>{
-      const counts=controlLines.filter(c=>c.vessel_model_id===ol.vessel_model_id);
       const firm=FIRM_STATUSES.includes(ol.status);
       const next=nextOf(ol.status);
       return <div key={ol.id} style={{border:`1.5px solid ${C.border}`,borderRadius:8,padding:12,marginBottom:10,background:C.white}}>
@@ -4961,34 +4963,29 @@ function VesselLines({ order, lines, vesselModels, controlLines, actions }) {
         </div>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap",marginTop:10}}>
           <div style={{fontSize:11,color:C.textMid}}>
-            {packingTypeSummary(counts)}
-            {counts.length===0&&<span style={{color:C.red,fontWeight:700}}>⚠ No control list for this model — nothing will be forecast.</span>}
-            {!ol.paint_start_date&&<div style={{color:C.warnText,fontWeight:700,marginTop:2}}>⚠ Set the planned paint-start date — all parts are dated from it.</div>}
+            {!ol.paint_start_date&&<div style={{color:C.warnText,fontWeight:700,marginTop:2}}>⚠ Set the planned paint-start date. Until then, parts are dated from the ship date.</div>}
           </div>
           {next&&<Btn variant="outline" style={{padding:"5px 12px",fontSize:12}} disabled={busy}
-            onClick={()=>{if(next==="Shipped"&&!window.confirm("Mark as shipped? Parts leave for the manufacturer."))return; run(()=>actions.updateOrderLine(ol,{status:next}));}}>→ {next}</Btn>}
+            onClick={()=>{if(next==="Shipped"&&!window.confirm("Mark this vessel as shipped? This changes the vessel only. Parts leave the forecast as they are picked, or when the order closes."))return; run(()=>actions.updateOrderLine(ol,{status:next}));}}>→ {next}</Btn>}
         </div>
       </div>;
     })}
     <div style={{background:"#EBF2FA",border:"1px solid #9DC3E6",borderRadius:8,padding:12}}>
-      <div style={{fontSize:12,fontWeight:700,color:C.navy,marginBottom:8}}>+ Add vessels</div>
+      <div style={{fontSize:12,fontWeight:700,color:C.navy,marginBottom:4}}>+ Add vessels</div>
+      <div style={{fontSize:12,color:locked?C.warnText:C.textMid,fontWeight:locked?700:400,marginBottom:8}}>{locked
+        ? "🔒 Load this order's packing slips first. Parts and quantities come only from them."
+        : `Packing slips loaded: ${loadedLists.join(", ")}. Load every slip this order needs before adding vessels. Vessels set the need-by date, not the parts. An add-on order for missed parts doesn't need a vessel.`}</div>
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(130px,1fr))",gap:8,alignItems:"end"}}>
-        <Sel value={add.vessel_model_id} onChange={e=>setAdd(a=>({...a,vessel_model_id:e.target.value}))}>
+        <Sel value={add.vessel_model_id} disabled={locked} onChange={e=>setAdd(a=>({...a,vessel_model_id:e.target.value}))}>
           <option value="">Vessel model…</option>{vesselModels.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}
         </Sel>
-        <input type="number" min="1" value={add.units} onChange={e=>setAdd(a=>({...a,units:e.target.value}))} style={{...inputStyle,fontFamily:"monospace"}} title="Number of vessels"/>
-        <input type="date" value={add.paint_start_date} onChange={e=>setAdd(a=>({...a,paint_start_date:e.target.value}))} style={inputStyle} title="Planned paint start"/>
-        <Btn variant="outline" disabled={!add.vessel_model_id||busy} onClick={()=>run(async()=>{await actions.addOrderLine({order_id:order.id,...add});setAdd({vessel_model_id:"",units:1,paint_start_date:"",ship_date:""});})}>Add</Btn>
+        <input type="number" min="1" value={add.units} disabled={locked} onChange={e=>setAdd(a=>({...a,units:e.target.value}))} style={{...inputStyle,fontFamily:"monospace"}} title="Number of vessels"/>
+        <input type="date" value={add.paint_start_date} disabled={locked} onChange={e=>setAdd(a=>({...a,paint_start_date:e.target.value}))} style={inputStyle} title="Planned paint start"/>
+        <Btn variant="outline" disabled={locked||!add.vessel_model_id||busy} onClick={()=>run(async()=>{await actions.addOrderLine({order_id:order.id,...add});setAdd({vessel_model_id:"",units:1,paint_start_date:"",ship_date:""});})}>Add</Btn>
       </div>
       {vesselModels.length===0&&<div style={{fontSize:11,color:C.red,marginTop:6}}>Create a vessel model on the Control Lists tab first.</div>}
     </div>
   </div>;
-}
-
-function packingTypeSummary(counts){
-  if(!counts.length) return null;
-  const by={}; counts.forEach(c=>{by[c.list_type]=(by[c.list_type]||0)+1;});
-  return <span>Control list: {Object.entries(by).map(([k,v])=>`${k} ${v}`).join(" · ")} part line(s). </span>;
 }
 
 function MaintenanceLines({ order, lines, parts, maintKits, kitLines, actions }) {
@@ -5256,9 +5253,9 @@ function OrderLpPanel({ order, lps, actions, disabled, packingCount=0, onOpenLp 
     <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap"}}>
       <div>
         <div style={{fontWeight:800,fontSize:13,color:C.navy}}>Shipment license plate</div>
-        {mine.length===0&&<div style={{fontSize:12,color:C.textLight}}>{packingCount>0?"None yet. Will load every line from this order's packing lists.":"None yet. No packing lists loaded, so it will load the control list(s) for this order's vessels and units."}</div>}
+        {mine.length===0&&<div style={{fontSize:12,color:C.textLight}}>{packingCount>0?"None yet. Will load every line from this order's packing lists.":(order.order_type==="maintenance"?"None yet. Will load this order's part lines.":"None yet. Upload the packing slips first; the license plate is built from them.")}</div>}
       </div>
-      <Btn variant={mine.length>0?"outline":"primary"} disabled={busy||disabled} onClick={()=>run(create)}>{busy?"Creating…":mine.length>0?"Create another LP":"Create LP from order"}</Btn>
+      <Btn variant={mine.length>0?"outline":"primary"} disabled={busy||disabled||(packingCount===0&&order.order_type!=="maintenance")} onClick={()=>run(create)}>{busy?"Creating…":mine.length>0?"Create another LP":"Create LP from order"}</Btn>
     </div>
     {mine.map(l=>{ const pr=lpPickProgress(l.items); const canPick=lpIsPrep(l.status)&&(l.type||"Outbound")==="Outbound"&&pr.qty>0;
       return <div key={l.id} style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",borderTop:`1px solid ${C.border}`,paddingTop:8}}>
@@ -5331,7 +5328,7 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
       </div>}
       <div style={{display:"grid",gap:10,background:C.offWhite,borderRadius:8,padding:12}}>
         <Sel label="Order type" value={f.order_type} onChange={set("order_type")}>
-          <option value="manufacturing">Manufacturing — vessel build (control lists)</option>
+          <option value="manufacturing">Manufacturing — vessel build (packing slips)</option>
           <option value="maintenance">Maintenance — customer purchase order (parts / kits)</option>
         </Sel>
         {toMfg&&<label style={{display:"flex",gap:8,alignItems:"flex-start",background:C.warnBg,border:`1.5px solid ${C.warnBdr}`,borderRadius:8,padding:"10px 12px",fontSize:13,color:C.warnText}}>
@@ -5367,7 +5364,7 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
       <SectionTitle>{isMaint?"Purchase order lines":"Vessels on this order"}</SectionTitle>
       {isMaint
         ? <MaintenanceLines order={order} lines={maintLines.filter(l=>l.order_id===order.id)} parts={parts} maintKits={maintKits} kitLines={kitLines} actions={actions}/>
-        : <VesselLines order={order} lines={orderLines.filter(l=>l.order_id===order.id)} vesselModels={vesselModels} controlLines={controlLines} actions={actions}/>}
+        : <VesselLines order={order} lines={orderLines.filter(l=>l.order_id===order.id)} vesselModels={vesselModels} loadedLists={[...new Set((packingLines||[]).filter(l=>l.order_id===order.id).map(l=>l.list_type))]} actions={actions}/>}
     </div>
   </Modal>;
 }
@@ -5582,7 +5579,7 @@ function SalesOrderImportModal({ customers, orders, parts, packingSlipTypes, act
           <Sel label="Order type" value={orderType} onChange={setH("orderType")}>
             {!orderType&&<option value="">Choose…</option>}
             <option value="maintenance">Maintenance — customer purchase order (parts / kits)</option>
-            <option value="manufacturing">Manufacturing — vessel build (control lists)</option>
+            <option value="manufacturing">Manufacturing — vessel build (packing slips)</option>
           </Sel>
           <div style={{fontSize:12,color:!orderType||(orderType==="maintenance"&&hasVesselList)?C.amber:C.textLight,fontWeight:!orderType||(orderType==="maintenance"&&hasVesselList)?700:400}}>
             {!orderType?"Spare Parts can be either. Choose Manufacturing if it goes with a vessel job, or Maintenance if the customer ordered the parts on their own."
@@ -5687,7 +5684,7 @@ function OrdersTab({ packingLines, packingSlipTypes, lps, orders, orderLines, ma
               {isMaint
                 ? <Badge color="gray">{ml.length} line(s) · {ml.filter(l=>l.status==="Open").length} open</Badge>
                 : Object.entries(byStatus).map(([s,n])=><Badge key={s} color={lineStatusColor(s)}>{n} × {s}</Badge>)}
-              {!isMaint&&vl.length===0&&<Badge color="amber">No vessels yet</Badge>}
+              {!isMaint&&o.status==="Open"&&!packingLines.some(l=>l.order_id===o.id)&&<Badge color="amber">No packing slips yet</Badge>}
               {lps.filter(l=>l.order_id===o.id).map(l=>{const pr=lpPickProgress(l.items);return <Badge key={l.id} color={lpStatusColor(l.status)}>🏷️ {l.id}{lpIsPrep(l.status)&&pr.qty?` · ${pr.picked}/${pr.qty}`:` · ${l.status}`}</Badge>;})}
             </div>
           </div>
@@ -5817,7 +5814,7 @@ function PoGroupCard({ g, supplier, parts, draftKeys, canCreate, onCreate, busy,
 // One forecast drives the header badge, the Inventory and Parts tabs, and the Replenishment tab,
 // so every screen gives the same answer. A part's Min Stock acts as its minimum unless the
 // item's procurement settings give one.
-function useReplenishmentForecast({ parts:allParts, procurement:allProc, controlLines, packingSlipTypes, purchaseOrders, poLines, kitLines, orderLines, maintLines, orders, packingLines=[] }, { horizon="180", tieBreak="maintenance" }={}) {
+function useReplenishmentForecast({ parts:allParts, procurement:allProc, lps=[], packingSlipTypes, purchaseOrders, poLines, kitLines, orderLines, maintLines, orders, packingLines=[] }, { horizon="180", tieBreak="maintenance" }={}) {
   const parts=useMemo(()=>allParts.filter(isActive),[allParts]);
   const procurement=useMemo(()=>{ const ok=new Set(parts.map(p=>p.id)); return allProc.filter(p=>ok.has(p.part_id)); },[allProc,parts]);
   const inactiveIds=useMemo(()=>new Set(allParts.filter(p=>!isActive(p)).map(p=>p.id)),[allParts]);
@@ -5835,12 +5832,12 @@ function useReplenishmentForecast({ parts:allParts, procurement:allProc, control
     return out;
   },[procurement,parts,directIds]);
   const result=useMemo(()=>forecast({
-    parts,procurement:procWithMins,supplierLinks,controlLines:controlLines.filter(c=>!directIds.has(c.part_id)&&!inactiveIds.has(c.part_id)),listTypes:packingSlipTypes,openPoLines,kitLines,
+    parts,procurement:procWithMins,supplierLinks,lps,listTypes:packingSlipTypes,openPoLines,kitLines,
     orderLines:orderLines.filter(l=>liveOrders.has(l.order_id)),
     maintenanceLines:maintLines.filter(l=>liveOrders.has(l.order_id)&&!directIds.has(l.part_id)&&!inactiveIds.has(l.part_id)),
     packingLines:packingLines.filter(l=>liveOrders.has(l.order_id)&&!directIds.has(l.part_id)&&!inactiveIds.has(l.part_id)),
     orders:orders.filter(o=>liveOrders.has(o.id)),
-  },{today:localToday(),horizonDays:+horizon,tieBreak}),[inactiveIds,directIds,parts,procWithMins,supplierLinks,controlLines,packingSlipTypes,openPoLines,kitLines,orderLines,maintLines,packingLines,orders,liveOrders,horizon,tieBreak]);
+  },{today:localToday(),horizonDays:+horizon,tieBreak}),[inactiveIds,directIds,parts,procWithMins,supplierLinks,lps,packingSlipTypes,openPoLines,kitLines,orderLines,maintLines,packingLines,orders,liveOrders,horizon,tieBreak]);
   const byPart=useMemo(()=>new Map(result.recommendations.map(r=>[r.part_id,r])),[result]);
   // Same rule as the Replenishment tab's "Late" + "Order soon" cards.
   const toOrderNow=useMemo(()=>result.recommendations.filter(r=>["late","order_soon"].includes(r.urgency)&&(r.firm_order_qty>0||r.flags.includes("expedite_open_po"))).length,[result]);
@@ -5860,7 +5857,7 @@ function stockStatus(part, rec){
   return {label:"OK",color:"green"};
 }
 
-function ReplenishmentTab({ packingLines=[], parts, suppliers, orders, orderLines, controlLines, packingSlipTypes, maintLines, kitLines, procurement, purchaseOrders, poLines, actions }) {
+function ReplenishmentTab({ packingLines=[], lps=[], parts, suppliers, orders, orderLines, packingSlipTypes, maintLines, kitLines, procurement, purchaseOrders, poLines, actions }) {
   const [view,setView]=useState("recs");
   const [horizon,setHorizon]=useState("180");
   const [tieBreak,setTieBreak]=useState("maintenance");
@@ -5871,7 +5868,7 @@ function ReplenishmentTab({ packingLines=[], parts, suppliers, orders, orderLine
   const [busy,run]=useRun();
   const [msg,setMsg]=useState("");
 
-  const {result}=useReplenishmentForecast({parts,procurement,controlLines,packingSlipTypes,purchaseOrders,poLines,kitLines,orderLines,maintLines,orders,packingLines},{horizon,tieBreak});
+  const {result}=useReplenishmentForecast({parts,procurement,lps,packingSlipTypes,purchaseOrders,poLines,kitLines,orderLines,maintLines,orders,packingLines},{horizon,tieBreak});
 
   // Supplier|part keys already on a Draft or Submitted requisition (not yet ordered, so the forecast still shows them).
   const draftKeys=useMemo(()=>{
@@ -5887,7 +5884,7 @@ function ReplenishmentTab({ packingLines=[], parts, suppliers, orders, orderLine
   const count=(u)=>recs.filter(r=>r.urgency===u&&(r.firm_order_qty>0||r.flags.includes("expedite_open_po"))).length;
   const attention=recs.filter(r=>r.flags.some(f=>flagColor(f)==="red")).length;
   const supplierOf=(id)=>suppliers.find(s=>s.id===id);
-  const hasDemandData=orderLines.length>0||maintLines.length>0||procurement.length>0||recs.length>0;   // min-stock items count too
+  const hasDemandData=packingLines.length>0||maintLines.length>0||procurement.length>0||recs.length>0;   // min-stock items count too
 
   const shownRecs=recs.filter(r=>(showTentative||r.firm_order_qty>0||r.flags.includes("expedite_open_po")||r.flags.includes("shortage_but_do_not_reorder"))
     && (filter==="all"||r.urgency===filter));
@@ -5932,7 +5929,7 @@ function ReplenishmentTab({ packingLines=[], parts, suppliers, orders, orderLine
 
     {view==="recs"&&<div>
       {!hasDemandData&&<div style={{background:C.warnBg,border:`1px solid ${C.warnBdr}`,borderRadius:8,padding:16,marginBottom:14,fontSize:13,color:C.warnText}}>
-        <strong>Nothing to forecast yet.</strong> 1) Define vessel models and their Main/Loose/Spare lists on <em>Control Lists</em>. 2) Enter vessel and maintenance orders on <em>Orders</em> with a planned paint-start date. 3) Link suppliers (with lead time and cost) on each part.</div>}
+        <strong>Nothing to forecast yet.</strong> 1) Import sales orders and their packing slips on <em>Orders</em>. 2) Set each order's ship date, or add its vessels with a planned paint-start date. 3) Link suppliers (with lead time and cost) on each part.</div>}
       <div style={{display:"flex",gap:8,marginBottom:10,flexWrap:"wrap"}}>
         {[["all","All"],["late","Late"],["order_soon","Order soon"],["planned","Planned"]].map(([k,l])=><button key={k} onClick={()=>setFilter(k)} style={{background:filter===k?C.amber:C.white,color:C.navy,border:`1.5px solid ${filter===k?C.amber:C.border}`,borderRadius:16,padding:"4px 14px",fontSize:12,fontWeight:700,cursor:"pointer"}}>{l}</button>)}
       </div>
@@ -5973,7 +5970,7 @@ function ReplenishmentTab({ packingLines=[], parts, suppliers, orders, orderLine
           </tbody>
         </table>
       </div>
-      <div style={{fontSize:11,color:C.textLight,marginTop:8}}>Order qty = firm demand (lists final or later, and maintenance POs). Manufacturing demand comes from each order's loaded packing lists; a list type not loaded yet is estimated from the vessel lines and control list. Tentative adds demand from signed POs whose lists are not final. Stock reserved for released/staged vessels is held back.</div>
+      <div style={{fontSize:11,color:C.textLight,marginTop:8}}>Order qty = firm demand (lists final or later, and maintenance POs). Manufacturing parts and quantities come only from each order's loaded packing slips, less what's already picked. Vessels set the dates. Tentative is demand on orders whose vessels are at PO Signed or Lists Draft. Stock reserved for released/staged vessels is held back.</div>
     </div>}
 
     {view==="pos"&&<div>
@@ -6160,7 +6157,7 @@ function MainApp({ user, onSignOut }) {
   const {fabricators,parts,suppliers,lps,labelQueue,labelPrintedAt,mfgBarcodes,supplierStock,packingSlipTypes,customers,
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
     loading,error,actions}=useData();
-  const replen=useReplenishmentForecast({parts,procurement,controlLines,packingSlipTypes,purchaseOrders,poLines,kitLines,orderLines,maintLines,orders,packingLines});
+  const replen=useReplenishmentForecast({parts,procurement,lps,packingSlipTypes,purchaseOrders,poLines,kitLines,orderLines,maintLines,orders,packingLines});
   const alerts=replen.toOrderNow;   // parts to order now: same count as Replenishment's Late + Order soon
   const [isAdmin,setIsAdmin]=useState(user?.app_metadata?.role==="admin");
   useActivityHeartbeat(tab,()=>signOutDeactivated(onSignOut));   // Users tab "Online now" + sign out if deactivated
@@ -6258,7 +6255,7 @@ function MainApp({ user, onSignOut }) {
           :tab==="binlabels"?<BinLabelsTab parts={parts.filter(isActive)} allParts={parts} labelQueue={labelQueue} labelPrintedAt={labelPrintedAt} actions={actions} ui={{C,Btn,Input,Sel,SectionTitle}}/>
           :tab==="orders"?<OrdersTab packingLines={packingLines} packingSlipTypes={packingSlipTypes} lps={lps} orders={orders} orderLines={orderLines} maintLines={maintLines} customers={customers} vesselModels={vesselModels} controlLines={controlLines} maintKits={maintKits} kitLines={kitLines} parts={parts} actions={actions} focus={orderFocus} onFocusDone={()=>setOrderFocus(null)} onOpenLp={openLp}/>
           :tab==="controllists"?<ControlListsTab vesselModels={vesselModels} controlLines={controlLines} maintKits={maintKits} kitLines={kitLines} asmLines={asmLines} parts={parts} packingSlipTypes={packingSlipTypes} actions={actions}/>
-          :tab==="replenish"?<ReplenishmentTab packingLines={packingLines} parts={parts} suppliers={suppliers} orders={orders} orderLines={orderLines} controlLines={controlLines} packingSlipTypes={packingSlipTypes} maintLines={maintLines} kitLines={kitLines} procurement={procurement} purchaseOrders={purchaseOrders} poLines={poLines} actions={actions}/>
+          :tab==="replenish"?<ReplenishmentTab packingLines={packingLines} lps={lps} parts={parts} suppliers={suppliers} orders={orders} orderLines={orderLines} packingSlipTypes={packingSlipTypes} maintLines={maintLines} kitLines={kitLines} procurement={procurement} purchaseOrders={purchaseOrders} poLines={poLines} actions={actions}/>
           :tab==="pos"?<PurchaseOrdersTab purchaseOrders={purchaseOrders} poLines={poLines} suppliers={suppliers} parts={parts} actions={actions}/>
           :tab==="audit"?<AuditLogTab/>
           :tab==="users"&&isAdmin?<UsersTab currentUserId={user?.id}/>

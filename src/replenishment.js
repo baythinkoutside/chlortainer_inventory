@@ -2,12 +2,14 @@
 // Pure functions: no React, no Supabase. Feed it rows, get recommendations back.
 //
 // Two purposes share one stock pool:
-//   1. Manufacturing fulfillment. The order's loaded packing lists (Main/Loose/Spare) are the
-//      parts it needs. For a list type that has not been loaded yet, the vessel lines x the
-//      control list for that type stand in as an estimate.
+//   1. Manufacturing fulfillment. The order's loaded packing slips (Main/Loose/Spare) are the
+//      only source of its parts and quantities. Vessel lines never add or remove parts; they
+//      only set the need-by date and whether the demand is firm.
 //      Every list type is needed at the planned paint-start date minus pick/box/stage time,
 //      because staged parts ship when vessels pass hydro and move to paint.
 //   2. Customer maintenance POs: direct part lines and kits (confirmed POs only).
+//
+// Parts already picked for an order have left stock, so they are taken off its demand too.
 //
 // Firmness: lists in PO Signed / Lists Draft are TENTATIVE; Lists Final onward are FIRM.
 // Allocation: Released / Staged lines reserve stock (picked parts stay on the shelf until
@@ -61,11 +63,11 @@ const PROCUREMENT_DEFAULT = {
 const ANCHOR_FIELD = { paint_start: "paint_start_date", ship_date: "ship_date", build_start: "build_start_date" };
 
 // Manufacturing demand -> dated demand events.
-// A manufacturing order's loaded packing lists are what it needs, list type by list type.
-// Only for a list type with no packing list loaded do vessel lines x control lists stand in.
-// Dates and firmness come from the order's vessel lines (earliest anchor wins); an order with
-// packing lists but no vessel lines is firm and dated from the order's ship date.
-export function buildPlannedDemand({ orderLines, controlLines, listTypes, today, packingLines = [], orders = [] }) {
+// A manufacturing order needs exactly what its loaded packing slips list. An order with no packing
+// slip has no demand, whatever vessels are on it.
+// Dates and firmness come from the order's open vessel lines (earliest anchor wins); with none,
+// the demand is firm and dated from the order's ship date.
+export function buildPlannedDemand({ orderLines, listTypes, today, packingLines = [], orders = [] }) {
   const typeInfo = Object.fromEntries(listTypes.map((t) => [t.name, t]));
   const infoFor = (lt) => typeInfo[lt] || { needed_by_anchor: "paint_start", lead_buffer_days: 0 };
   const anchorOf = (ol, lt) => {
@@ -73,8 +75,6 @@ export function buildPlannedDemand({ orderLines, controlLines, listTypes, today,
     const anchor = ol[primary] || ol.paint_start_date || ol.ship_date || ol.build_start_date || null;
     return { anchor, fallback: !!anchor && !ol[primary] };
   };
-  const byModel = {};
-  for (const c of controlLines) (byModel[c.vessel_model_id] ||= []).push(c);
   const mfgOrders = new Map(orders.filter((o) => (o.order_type || "manufacturing") === "manufacturing").map((o) => [o.id, o]));
   const packed = {}; // order_id -> list_type -> [lines]
   for (const pl of packingLines) {
@@ -85,28 +85,10 @@ export function buildPlannedDemand({ orderLines, controlLines, listTypes, today,
   for (const ol of orderLines) (linesByOrder[ol.order_id] ||= []).push(ol);
 
   const events = [];
-  // 1. Control-list estimate, only for list types this order has no packing list for.
-  for (const ol of orderLines) {
-    const firm = FIRM_STATUSES.includes(ol.status);
-    if (!firm && !TENTATIVE_STATUSES.includes(ol.status)) continue; // Shipped / Cancelled
-    for (const c of byModel[ol.vessel_model_id] || []) {
-      if (packed[ol.order_id]?.[c.list_type]) continue;
-      const { anchor, fallback } = anchorOf(ol, c.list_type);
-      events.push({
-        source: "manufacturing", basis: "control_list", firm, allocated: ALLOCATED_STATUSES.includes(ol.status),
-        part_id: c.part_id, qty: Number(c.qty_per_unit) * ol.units,
-        needed_by: addDays(anchor || today, -(infoFor(c.list_type).lead_buffer_days || 0)),
-        order_id: ol.order_id, order_line_id: ol.id, list_type: c.list_type,
-        undated: !anchor, date_fallback: fallback,
-      });
-    }
-  }
-  // 2. Loaded packing lists.
   for (const [orderId, byType] of Object.entries(packed)) {
     const order = mfgOrders.get(orderId);
     const all = linesByOrder[orderId] || [];
     const live = all.filter((ol) => FIRM_STATUSES.includes(ol.status) || TENTATIVE_STATUSES.includes(ol.status));
-    if (all.length && !live.length) continue; // every vessel line shipped or cancelled
     for (const [listType, lines] of Object.entries(byType)) {
       let firm = true, allocated = false, anchor = order.ship_date || null, fallback = false, lineId = null;
       if (live.length) {
@@ -131,6 +113,36 @@ export function buildPlannedDemand({ orderLines, controlLines, listTypes, today,
     }
   }
   return events;
+}
+
+// What has already left stock for each order: Map "order|part" -> qty.
+// Warehouse parts leave when picked. Fabricator-stock parts leave when the plate ships.
+export function fulfilledByOrder(lps = []) {
+  const out = new Map();
+  for (const lp of lps) {
+    if (!lp.order_id || lp.status === "Cancelled" || (lp.type || "Outbound") !== "Outbound") continue;
+    const shipped = lp.status === "Shipped" || lp.status === "Delivered";
+    for (const it of lp.items || []) {
+      if (it.source === "direct" || it.no_stock) continue;
+      const q = it.source === "fabricator" ? (shipped && it.from_fab ? Number(it.qty) || 0 : 0) : Number(it.picked) || 0;
+      if (q > 0) { const k = `${lp.order_id}|${it.partId}`; out.set(k, (out.get(k) || 0) + q); }
+    }
+  }
+  return out;
+}
+
+// Take fulfilled quantities off the demand events, earliest need first. Never goes below zero, and
+// extra parts picked beyond an order's demand don't reduce any other order.
+export function netFulfilled(events, fulfilled) {
+  if (!fulfilled || !fulfilled.size) return events;
+  const left = new Map(fulfilled);
+  return [...events].sort((a, b) => a.needed_by.localeCompare(b.needed_by)).flatMap((e) => {
+    const k = `${e.order_id}|${e.part_id}`;
+    const take = Math.min(left.get(k) || 0, e.qty);
+    if (take <= 0) return [e];
+    left.set(k, left.get(k) - take);
+    return e.qty - take > 0 ? [{ ...e, qty: e.qty - take }] : [];
+  });
 }
 
 // Customer maintenance POs: direct part lines and kit lines (kits expand to parts).
@@ -261,16 +273,16 @@ export function forecast(input, optsIn = {}) {
   const opts = { ...DEFAULTS, ...optsIn };
   const { today, horizonDays, soonDays } = opts;
   const {
-    parts = [], procurement = [], supplierLinks = [], controlLines = [], orderLines = [],
+    parts = [], procurement = [], supplierLinks = [], orderLines = [],
     listTypes = [], openPoLines = [], historyMonthlyUsage = {},
-    maintenanceLines = [], kitLines = [], packingLines = [], orders = [],
+    maintenanceLines = [], kitLines = [], packingLines = [], orders = [], lps = [],
   } = input;
 
   const procMap = Object.fromEntries(procurement.map((p) => [p.part_id, { ...PROCUREMENT_DEFAULT, ...p }]));
-  const events = [
-    ...buildPlannedDemand({ orderLines, controlLines, listTypes, today, packingLines, orders }),
+  const events = netFulfilled([
+    ...buildPlannedDemand({ orderLines, listTypes, today, packingLines, orders }),
     ...buildMaintenanceDemand({ maintenanceLines, kitLines, today }),
-  ];
+  ], fulfilledByOrder(lps));
   const eventsByPart = {};
   for (const e of events) (eventsByPart[e.part_id] ||= []).push(e);
   const poByPart = {};
