@@ -634,8 +634,7 @@ function useData() {
     if(!order) throw new Error("Order not found.");
     const {items,skipped,fromPacking}=buildOrderLpItems(order);
     if(items.length===0) throw new Error((order.order_type||"manufacturing")==="manufacturing"?"Nothing to load yet. Upload this order's packing slips first; the license plate is built from them.":"Nothing to load: this order has no packing slip and no part lines yet.");
-    const cust=customers.find(c=>c.id===order.customer_id);
-    const id=await createLP({type:"Outbound",destination:[cust?.name,order.project_name].filter(Boolean).join(" - ")||order.id,status:"Open",quote_number:order.quote_number,po_number:order.po_number,customer_id:order.customer_id,order_id:order.id},items);
+    const id=await createLP({type:"Outbound",destination:lpDestination(order,customers),status:"Open",quote_number:order.quote_number,po_number:order.po_number,customer_id:order.customer_id,order_id:order.id},items);
     await fetchAll();
     return {id,lines:items.length,direct:items.filter(i=>i.source==="direct").length,fromFab:items.filter(i=>i.source==="fabricator").length,skipped,fromPacking};
   }
@@ -683,7 +682,7 @@ function useData() {
       if(d.createLp){
         const {items}=buildOrderLpItems({id,order_type:orderType},rows);
         if(items.length){
-          lpId=await createLP({type:"Outbound",destination:[customerName,d.projectName].filter(Boolean).join(" - ")||id,status:"Open",quote_number:d.quote,po_number:d.po,customer_id:customerId,order_id:id},items);
+          lpId=await createLP({type:"Outbound",destination:lpDestination({id,ship_to_name:st.name||shipC.name||customerName,project_name:d.projectName},customers),status:"Open",quote_number:d.quote,po_number:d.po,customer_id:customerId,order_id:id},items);
           done.push(`license plate ${lpId}`);
         }
       }
@@ -1200,12 +1199,34 @@ function useData() {
   }
   // The ship date lives on the order, so every packing list and license plate on the order shares it.
   // Part lines that were due on the old ship date (sales order import sets them that way) move with it.
+  // While a license plate is at TGO it follows its order: buyer, Ship To, and quote / P.O. numbers it still shares.
+  async function syncLpsFromOrder(before,after){
+    const keys=["customer_id","project_name","quote_number","po_number","ship_to_customer_id",...SHIP_TO_KEYS];
+    if(!before||!keys.some(k=>(before[k]||"")!==(after[k]||""))) return;
+    const {data,error}=await _sb.from("license_plates").select("id,status,customer_id,destination,quote_number,po_number").eq("order_id",after.id);
+    if(error) throw new Error(error.message);
+    for(const lp of (data||[]).filter(l=>lpIsPrep(l.status))){
+      const ch={};
+      if((lp.customer_id||null)!==(after.customer_id||null)) ch.customer_id=after.customer_id||null;
+      const dest=lpDestination(after,customers); if(dest!==lp.destination) ch.destination=dest;
+      ["quote_number","po_number"].forEach(k=>{ if((before[k]||"")!==(after[k]||"")&&(lp[k]||"")===(before[k]||"")) ch[k]=after[k]||null; });
+      if(!Object.keys(ch).length) continue;
+      await dbRun(_sb.from("license_plates").update(ch).eq("id",lp.id));
+      await logAudit("lp_edit","license_plate",lp.id,{after:ch,sync_from_order:after.id});
+    }
+  }
+  async function updateFabricator(id,changes){
+    await dbRun(_sb.from("fabricators").update(changes).eq("id",id));
+    await logAudit("fabricator_edit","fabricator",id,changes); await fetchAll();
+  }
   async function updateOrder(id,changes){
+    const cur=orders.find(o=>o.id===id);
     const oldShip=orders.find(o=>o.id===id)?.ship_date||null;
     await dbRun(_sb.from("orders").update(changes).eq("id",id));
     if(oldShip&&changes.ship_date&&changes.ship_date!==oldShip)
       await dbRun(_sb.from("maintenance_order_lines").update({needed_by:changes.ship_date}).eq("order_id",id).eq("status","Open").eq("needed_by",oldShip));
-    await logAudit("order_edit","order",id,changes); await fetchAll();
+    await logAudit("order_edit","order",id,changes);
+    try{ await syncLpsFromOrder(cur,{...cur,...changes}); } finally { await fetchAll(); }
   }
   // Reissued slips can carry a new quote or P.O. number. Updates the order and its license plates still at TGO;
   // plates that have left keep the number they shipped under. source = the slips the numbers were read from.
@@ -1375,7 +1396,7 @@ function useData() {
     vesselModels,controlLines,orders,orderLines,packingLines,maintKits,kitLines,asmLines,maintLines,procurement,purchaseOrders,poLines,
     loading,error,actions:{savePackingList,deletePackingList,addPart,updateStock,adjustSupplierStock,countStock,setShipsDirect,setStockedAt,setFabStock,moveFabStock,allFabricators:fabricators,movePart,movePartsBulk,recordBinLabelPrint,addSupplier,updateSupplier,deleteSupplier,linkSupplier,unlinkSupplier,createLP,createLpFromOrder,updateLPStatus,updateLP,pickLpItem,unpickLpItem,addMfgBarcode,deleteMfgBarcode,uploadPartImage,removePartImage,setPartActive,updatePartDescription,addPackingSlipType,addCustomer,updateCustomer,deleteCustomer,
       saveVesselModel,deleteVesselModel,saveControlLine,deleteControlLine,importControlLists,saveKit,deleteKit,saveKitLine,deleteKitLine,saveAssemblyLine,deleteAssemblyLine,buildAssembly,breakDownAssembly,assemblyLinesFor:(id)=>asmLines.filter(l=>l.assembly_part_id===id),updateListType,
-      createOrder,updateOrder,applySlipNumbers,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,listSalesOrderPdfs,uploadOrderPdf,deleteOrderPdfs,removeOpenMaintLines,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
+      createOrder,updateOrder,updateFabricator,applySlipNumbers,deleteOrder,importSalesOrder,getSalesOrderPdfUrl,listSalesOrderPdfs,uploadOrderPdf,deleteOrderPdfs,removeOpenMaintLines,getAppSetting,setAppSetting,addOrderLine,updateOrderLine,deleteOrderLine,addMaintLine,updateMaintLine,deleteMaintLine,
       saveProcurement,createPurchaseOrder,updatePurchaseOrder,deletePurchaseOrder,receivePoLine,receiveWithoutPo,lpOrderDiff,substitutePart,queueItemLabels,updateLabelQueue,removeLabelQueue}};
 }
 
@@ -3847,7 +3868,7 @@ const lpAtFabricator=s=>s==="Sent to Fabricator"||s==="Received"||s==="Received 
 // Letter-size, table layout: grouped by packing list type (Main / Loose / Spare…), then by box,
 // lines in bin order. Direct-ship items listed separately. Photos and line barcodes can be
 // switched off in the print window before printing.
-async function printLicensePlate({ lp, shipDate, items, parts, customer, packingSlipTypes=[], fabricator, fabricators=[] }){
+async function printLicensePlate({ lp, shipDate, items, parts, addrs={}, projectName, packingSlipTypes=[], fabricator, fabricators=[] }){
   const w=window.open("","_blank");           // open first, inside the click, so pop-up blockers allow it
   if(!w){ alert("Allow pop-ups to print the license plate."); return; }
   w.document.write("<p style='font:14px Arial;padding:24px'>Preparing license plate…</p>");
@@ -3916,7 +3937,7 @@ async function printLicensePlate({ lp, shipDate, items, parts, customer, packing
   const summary=lists.map(name=>{const r=warehouse.filter(x=>listOf(x.it)===name).map(x=>x.it); const nb=new Set(r.map(it=>it.box).filter(b=>b&&b!==name)).size;
     return `<tr><td><b>${esc(name)}</b></td><td>${r.length}</td><td>${sumQty(r)}</td><td>${nb||"—"}</td></tr>`;}).join("")
     +(direct.length?`<tr class="dim"><td>Ships direct / fabricator stock (not in container)</td><td>${direct.length}</td><td>${sumQty(direct)}</td><td>—</td></tr>`:"");
-  const addr=customer?[customer.address_line1,customer.address_line2,[customer.city,customer.state].filter(Boolean).join(", ")+(customer.zip?" "+customer.zip:"")].filter(x=>x&&x.trim()).map(esc).join("<br>"):"";
+  const party=(title,a)=>a&&(a.name||a.address)?`<div class="party"><span>${title}</span><b>${esc(a.name||"")}</b>${addrLines(a).map(l=>`<div>${esc(l)}</div>`).join("")}</div>`:"";
   const created=String(lp.createdAt||lp.created_at||"").slice(0,10);
   const kv=(k,v)=>v?`<div class="kv"><span>${k}</span><b>${esc(v)}</b></div>`:"";
 
@@ -3962,6 +3983,8 @@ async function printLicensePlate({ lp, shipDate, items, parts, customer, packing
 .head{display:grid;grid-template-columns:1fr 2.9in;gap:14px;border:2px solid #1C2B3A;border-top:5px solid #F5A623;border-radius:6px;padding:10px 12px;margin:12px 0 10px}
 .co{font-size:18px;font-weight:900}.co small{display:block;font-size:9px;letter-spacing:2px;color:#8A5A00;text-transform:uppercase}
 .kvs{display:grid;grid-template-columns:1fr 1fr;gap:4px 14px;margin-top:8px}.kv span{display:block;font-size:8.5px;text-transform:uppercase;letter-spacing:.6px;color:#667}.kv b{font-size:11.5px}
+.parties{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;border:1.5px solid #1C2B3A;border-radius:4px;margin:0 0 10px;page-break-inside:avoid}
+.party{padding:6px 10px;border-left:1px solid #1C2B3A;font-size:11px;line-height:1.35;overflow-wrap:anywhere}.party:first-child{border-left:0}.party span{display:block;font-size:9px;font-weight:800;text-transform:uppercase;letter-spacing:.6px;color:#4A5568}.party b{font-size:12.5px}
 .lpbc{text-align:center}.lpbc svg{width:100%;height:.9in}.nobc{font:700 11px monospace}.lpid{font:800 15px monospace;margin-top:2px}
 .badges{margin-top:4px}.badge{display:inline-block;font-size:9px;font-weight:800;text-transform:uppercase;border:1px solid #9AA;border-radius:3px;padding:1px 6px;margin:0 2px}
 .sum{width:100%;border-collapse:collapse;margin:0 0 12px;font-size:11px}.sum th{background:#E8EDF2;text-align:left;padding:4px 8px;font-size:9px;text-transform:uppercase;letter-spacing:.5px}.sum td{padding:4px 8px;border-bottom:1px solid #E0E3E7}.sum .dim td{color:#667}
@@ -4000,15 +4023,13 @@ body.no-photos .ph{display:none}body.no-bc .lbc{display:none}body.no-bins .bin{d
   <div>
     <div class="co">ChlorTainer<small>TGO Technologies · License Plate / Packing List</small></div>
     <div class="kvs">
-      ${kv("Customer",customer?.name)}${kv("Ship to",lp.destination&&lp.destination!==customer?.name?lp.destination:"")}
-      ${kv("Order",lp.order_id)}${kv("Quote",lp.quote_number)}${kv("Customer PO",lp.po_number)}${kv("Ship date",shipDate?fmtDate(shipDate):"")}${kv("Created",created)}
-      ${kv("Fabricator",fabricator?.name)}
+      ${kv("Project",projectName)}${kv("Order",lp.order_id)}${kv("Quote",lp.quote_number)}${kv("Customer PO",lp.po_number)}${kv("Ship date",shipDate?fmtDate(shipDate):"")}${kv("Created",created)}
     </div>
-    ${addr?`<div class="kv" style="margin-top:6px"><span>Address</span><b style="font-weight:400">${addr}</b></div>`:""}
   </div>
   <div class="lpbc">${bcSvg(lp.id,"lp")}<div class="lpid">${esc(lp.id)}</div>
     <div class="badges"><span class="badge">${esc(lp.type||"Outbound")}</span><span class="badge">${esc(lp.status||"")}</span></div></div>
 </div>
+<div class="parties">${party("Sold To",addrs.soldTo)}${party("Ship To",addrs.shipTo)}${party("Deliver parts to",addrs.deliverTo)}</div>
 <table class="sum"><thead><tr><th>Packing list</th><th>Lines</th><th>Pieces</th><th>Boxes</th></tr></thead><tbody>${summary}
   <tr><td><b>Total</b></td><td><b>${items.length}</b></td><td><b>${sumQty(items)}</b></td><td></td></tr></tbody></table>
 ${sections}${directSec}
@@ -4024,6 +4045,43 @@ document.getElementById("opBc").onchange=function(e){ document.body.classList.to
   w.document.close();
 }
 
+// Sold To, Ship To and the painting fabricator on a license plate. They come from the order while the plate
+// is at TGO; once it leaves they are a fixed copy.
+function LpAddressPanel({ addrs, order, onOpenOrder, outbound, locked, cancelled, fabricators, fabricatorId, onAssign, actions, isMfg }) {
+  const [edit,setEdit]=useState(null);
+  const [busy,run]=useRun();
+  const fab=(fabricators||[]).find(f=>f.id===fabricatorId);
+  const cap={fontSize:11,fontWeight:800,color:C.textLight,textTransform:"uppercase",letterSpacing:.6,marginBottom:3};
+  const Block=({title,a,none})=><div><div style={cap}>{title}</div>{a?.name||addrLines(a).length
+    ? <><div style={{fontWeight:700,fontSize:14,color:C.navy,overflowWrap:"anywhere"}}>{a.name}</div>{addrLines(a).map((l,i)=><div key={i} style={{fontSize:12,color:C.textMid,overflowWrap:"anywhere"}}>{l}</div>)}</>
+    : <div style={{fontSize:13,color:C.textMid}}>{none}</div>}</div>;
+  const setE=k=>e=>setEdit(p=>({...p,[k]:e.target.value}));
+  return <div style={{border:`1.5px solid ${C.border}`,borderRadius:8,padding:12,display:"grid",gap:12}}>
+    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:14}}>
+      <Block title="Sold To" a={addrs.soldTo} none="Not set"/>
+      <Block title="Ship To" a={addrs.shipTo} none="Not set"/>
+      {outbound&&<div style={{display:"grid",gap:6,alignContent:"start"}}>
+        <Block title="Deliver parts to" a={addrs.deliverTo} none={isMfg?"Choose the painting fabricator":"Straight to Ship To"}/>
+        {!locked&&<select aria-label="Painting fabricator" value={fabricatorId} onChange={e=>{ setEdit(null); onAssign(e.target.value); }} style={{...inputStyle,padding:"5px 8px",fontSize:12}}>
+          <option value="">{isMfg?"Painting fabricator…":"— no fabricator —"}</option>
+          {(fabricators||[]).filter(f=>f.active||f.id===fabricatorId).map(f=><option key={f.id} value={f.id}>{f.name}</option>)}
+        </select>}
+        {!locked&&fab&&!edit&&<button onClick={()=>setEdit({address:fab.address||"",city:fab.city||"",state:fab.state||"",zip:fab.zip||"",contact:fab.contact||"",phone:fab.phone||""})} style={{justifySelf:"start",border:"none",background:"none",padding:0,color:fab.address?C.navy:C.red,fontSize:12,fontWeight:700,textDecoration:"underline",cursor:"pointer"}}>{fab.address?"Edit address":"⚠ Add address"}</button>}
+      </div>}
+    </div>
+    {edit&&fab&&<div style={{background:C.offWhite,borderRadius:8,padding:12,display:"grid",gap:10}}>
+      <div style={{fontWeight:700,fontSize:13,color:C.navy}}>{fab.name} address <span style={{fontWeight:400,color:C.textMid}}>used on every license plate still at TGO</span></div>
+      <Input label="Street" value={edit.address} onChange={setE("address")}/>
+      <div style={{display:"grid",gridTemplateColumns:"minmax(0,2fr) minmax(0,.7fr) minmax(0,1fr)",gap:10}}><Input label="City" value={edit.city} onChange={setE("city")}/><Input label="State" value={edit.state} onChange={setE("state")}/><Input label="ZIP" value={edit.zip} onChange={setE("zip")}/></div>
+      <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:10}}><Input label="Attn" value={edit.contact} onChange={setE("contact")}/><Input label="Phone" value={edit.phone} onChange={setE("phone")}/></div>
+      <div style={{display:"flex",gap:8}}><Btn disabled={busy} onClick={()=>run(async()=>{ await actions.updateFabricator(fab.id,Object.fromEntries(Object.entries(edit).map(([k,v])=>[k,v.trim()||null]))); setEdit(null); })}>Save address</Btn><Btn variant="outline" onClick={()=>setEdit(null)}>Cancel</Btn></div>
+    </div>}
+    <div style={{fontSize:12,color:C.textMid,display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
+      {cancelled?null:locked?(addrs.frozen?"🔒 Saved when this license plate left TGO.":"This license plate has left TGO."):order?<>Sold To and Ship To come from the order. {onOpenOrder&&<button onClick={()=>onOpenOrder(order.id)} style={{border:"none",background:"none",padding:0,color:C.navy,fontSize:12,fontWeight:700,textDecoration:"underline",cursor:"pointer"}}>Change them on the order</button>}</>:null}
+    </div>
+  </div>;
+}
+
 function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, packingSlipTypes, mfgBarcodes, actions, onClose, onStartPick, onOpenOrder }) {
   // Every change saves as soon as it is made (text fields when you leave the box,
   // quantities ~0.7 s after the last change). Status changes use the buttons at the top.
@@ -4036,7 +4094,11 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
   const [packingSlipType,setPackingSlipType]=useState(lp.packing_slip_type||"");
   const [quoteNumber,setQuoteNumber]=useState(lp.quote_number||"");
   const [poNumber,setPoNumber]=useState(lp.po_number||"");
-  const customer=customers?.find(c=>c.id===(customerId||lp.customer_id));
+  // The order drives these while the plate is at TGO.
+  useEffect(()=>{ setCustomerId(lp.customer_id||""); },[lp.customer_id]);
+  useEffect(()=>{ setDestination(lp.destination||""); },[lp.destination]);
+  useEffect(()=>{ setQuoteNumber(lp.quote_number||""); },[lp.quote_number]);
+  useEffect(()=>{ setPoNumber(lp.po_number||""); },[lp.po_number]);
   const [lblOpen,setLblOpen]=useState(false);
   const [lblKey,setLblKey]=useState(()=>{ try{ const k=localStorage.getItem("ct_lp_label_stock"); return LP_LABEL_SIZES[k]?k:"avery5164"; }catch(_){ return "avery5164"; } });
   const [lblCopies,setLblCopies]=useState(1);
@@ -4110,6 +4172,16 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
   const checkedCount=items.filter(it=>it.checked).length;
   const hasChecklist=items.some(it=>it.list||it.source);
   const [fabricatorId,setFabricatorId]=useState(lp.fabricator_id||"");
+  const addrs=lpAddresses({...lp,destination,customer_id:customerId||lp.customer_id,fabricator_id:fabricatorId||null},order,customers,fabricators);
+  const isMfg=order&&(order.order_type||"manufacturing")==="manufacturing";
+  // Never print a manufacturing plate as if the parts went straight to the customer.
+  const printAddrs=isMfg&&type==="Outbound"&&lpIsPrep(status)&&!addrs.deliverTo?{...addrs,deliverTo:{name:"Painting fabricator not chosen"}}:addrs;
+  async function assignFabricator(v){
+    const was=fabricatorId; setFabricatorId(v);
+    // Fabricator-stock lines with no source yet ship from the newly assigned fabricator.
+    if(v&&itemsRef.current.some(it=>it.source==="fabricator"&&!it.from_fab)) queueItemsSave(itemsRef.current.map(it=>it.source==="fabricator"&&!it.from_fab?{...it,from_fab:v}:it));
+    try{ await actions.updateLP(lp.id,{fabricator_id:v||null},{fabricator:v||null}); }catch(x){ setFabricatorId(was); setPickMsg({ok:false,text:"Could not assign: "+(x.message||x)}); }
+  }
   async function toggleResolved(i){
     if(!(await flushItems())) return;
     const who=(getCurrentUser()?.email||"TGO staff");
@@ -4179,7 +4251,11 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
       if(!window.confirm(hasPicks?"Cancel this license plate? Everything picked into it will be returned to inventory.":"Cancel this license plate?")) return;
     }
     if(next==="Open"&&status==="Cancelled"&&!window.confirm("Reopen this license plate? Its parts went back to stock and will need to be picked again.")) return;
-    if(next==="Sent to Fabricator"&&lpIsPrep(status)&&!fabricatorId&&!lp.fabricator_id&&!window.confirm("No fabricator is assigned, so no fabricator will see this license plate. Send anyway?")) return;
+    if(next==="Sent to Fabricator"&&lpIsPrep(status)){
+      if(!fabricatorId){ window.alert("Choose the painting fabricator first. The office needs it to tell PackMail where the parts go."); return; }
+      if(!addrs.deliverTo?.address&&!window.confirm(`No address is saved for ${addrs.deliverTo?.name||"this fabricator"}. The office will need it for PackMail. Send anyway?`)) return;
+    }
+    if(next==="Shipped"&&lpIsPrep(status)&&isMfg&&!window.confirm(`This is a manufacturing order, so its parts normally go to the painting fabricator first. Ship straight to ${addrs.shipTo?.name||"the customer"}?`)) return;
     if((next==="Open"&&!lpIsPrep(status)&&status!=="Cancelled")||(next==="Sent to Fabricator"&&status==="Shipped")||(next==="Shipped"&&status==="Delivered"))
       if(!window.confirm(`Move this license plate back to ${next}? Only do this if the last step was a mistake.`)) return;
     if(next==="Shipped"&&lpAtFabricator(status)&&status!=="Received"&&!window.confirm(status==="Received with issues"?"The fabricator reported a problem that is still open. Mark Shipped to the customer anyway?":"The fabricator hasn't checked off every item. Mark Shipped to the customer anyway?")) return;
@@ -4228,7 +4304,7 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
               <Btn variant="navy" style={{justifyContent:"center",minHeight:44}} onClick={syncFromOrder}>🔄 Update from order</Btn>
             </div>
           : <div style={{fontSize:11,color:C.greenText}}>✓ Lines match order {lp.order_id}</div>)}
-        <Btn variant="outline" style={{padding:"6px 14px",fontSize:12}} onClick={()=>printLicensePlate({shipDate:shipDateOk(shipDate)?shipDate:order?.ship_date,lp:{...lp,type,status,destination,quote_number:quoteNumber,po_number:poNumber,packing_slip_type:packingSlipType},items,parts,customer,packingSlipTypes,fabricators,fabricator:(fabricators||[]).find(f=>f.id===(fabricatorId||lp.fabricator_id))})}>🖨️ Print License Plate</Btn>
+        <Btn variant="outline" style={{padding:"6px 14px",fontSize:12}} onClick={()=>printLicensePlate({shipDate:shipDateOk(shipDate)?shipDate:order?.ship_date,lp:{...lp,type,status,destination,quote_number:quoteNumber,po_number:poNumber,packing_slip_type:packingSlipType},items,parts,addrs:printAddrs,projectName:order?.project_name,packingSlipTypes,fabricators,fabricator:(fabricators||[]).find(f=>f.id===(fabricatorId||lp.fabricator_id))})}>🖨️ Print License Plate</Btn>
         <Btn variant="outline" style={{padding:"6px 14px",fontSize:12}} onClick={()=>setLblOpen(o=>!o)}>🏷️ Box Labels {lblOpen?"▲":"▼"}</Btn>
         {lblOpen&&(()=>{
           const lpNow={...lp,type,status,destination,quote_number:quoteNumber,po_number:poNumber,packing_slip_type:packingSlipType};
@@ -4236,7 +4312,7 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
           const sz=LP_LABEL_SIZES[lblKey];
           const total=boxes.length*Math.max(1,Math.min(20,+lblCopies||1));
           const go=auto=>{ try{ localStorage.setItem("ct_lp_label_stock",lblKey); }catch(_){}
-            printLpLabels({lp:lpNow,items,customer,packingSlipTypes,sizeKey:lblKey,copies:lblCopies,skip:lblSkip},auto); };
+            printLpLabels({lp:lpNow,items,addrs:printAddrs,projectName:order?.project_name,packingSlipTypes,sizeKey:lblKey,copies:lblCopies,skip:lblSkip},auto); };
           return <div style={{width:"100%",maxWidth:460,background:C.white,border:`1px solid ${C.border}`,borderRadius:8,padding:12,display:"grid",gap:10}}>
             <div style={{fontSize:12,color:C.textMid}}>One label per box on this license plate ({boxes.length} box{boxes.length!==1?"es":""}), for the outside of each box or container.</div>
             <Sel label="Label stock" value={lblKey} onChange={e=>setLblKey(e.target.value)}>
@@ -4284,13 +4360,16 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
         <div style={{fontSize:12,color:C.textMid,marginTop:4}}>Applies to every packing slip on this license plate{otherLps>0?`, and to the ${otherLps} other license plate${otherLps>1?"s":""} on order ${order.id}`:""}.</div>
       </div>}
 
+      <LpAddressPanel addrs={addrs} order={order} onOpenOrder={onOpenOrder} outbound={type==="Outbound"} locked={!isPending} cancelled={status==="Cancelled"}
+        fabricators={fabricators} fabricatorId={fabricatorId} onAssign={assignFabricator} actions={actions} isMfg={isMfg}/>
+
       {/* Editable fields — only when Pending (each saves on its own) */}
       {isPending
         ? <div style={{display:"grid",gap:12}}>
             <Sel label="Type" value={type} onChange={e=>{setType(e.target.value);saveFields({type:e.target.value});}}>
               <option>Outbound</option><option>Inbound</option><option>Transfer</option>
             </Sel>
-            <Field label="Customer">
+            {!order&&<><Field label="Sold To">
               <select value={customerId} onChange={e=>{
                 const c=customers?.find(x=>x.id===e.target.value);
                 setCustomerId(e.target.value);
@@ -4301,11 +4380,11 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
                 {(customers||[]).map(c=><option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
             </Field>
-            <Field label="Destination">
+            <Field label="Ship To">
               <input value={destination} onChange={e=>setDestination(e.target.value)}
                 onBlur={()=>{ if(destination!==(lp.destination||"")) saveFields({destination}); }}
                 placeholder="Customer or location name" style={{...inputStyle,width:"100%"}}/>
-            </Field>
+            </Field></>}
             <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:12}}>
               <Field label="Quote Number">
                 <input value={quoteNumber} onChange={e=>setQuoteNumber(e.target.value)}
@@ -4337,17 +4416,11 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
           </div>
         : <div style={{display:"grid",gap:12}}>
             <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:12}}>
-              {[["Destination",destination],["Created",lp.createdAt||lp.created_at],["Line Items",items.length],["Total Qty",items.reduce((a,b)=>a+b.qty,0)]].map(([l,v])=>(
+              {[["Created",lp.createdAt||lp.created_at],["Line Items",items.length],["Total Qty",items.reduce((a,b)=>a+b.qty,0)]].map(([l,v])=>(
                 <div key={l}><div style={{fontSize:11,color:C.textLight,textTransform:"uppercase",letterSpacing:.6,marginBottom:3}}>{l}</div>
                   <div style={{fontFamily:["Line Items","Total Qty"].includes(l)?"monospace":"sans-serif",fontSize:["Line Items","Total Qty"].includes(l)?22:14,fontWeight:700,color:C.navy}}>{v}</div></div>
               ))}
             </div>
-            {customer&&<div style={{background:C.offWhite,borderRadius:6,padding:"10px 14px"}}>
-              <div style={{fontSize:10,fontWeight:700,color:C.textLight,textTransform:"uppercase",letterSpacing:.6,marginBottom:4}}>Customer</div>
-              <div style={{fontWeight:700,fontSize:14,color:C.navy}}>{customer.name}</div>
-              {(customer.address_line1||customer.city)&&<div style={{fontSize:12,color:C.textMid,marginTop:2}}>{[customer.address_line1,customer.city,customer.state,customer.zip].filter(Boolean).join(", ")}</div>}
-              {customer.phone&&<div style={{fontSize:12,color:C.textMid}}>📞 {customer.phone}</div>}
-            </div>}
             {lp.packing_slip_type&&<div><div style={{fontSize:11,color:C.textLight,textTransform:"uppercase",letterSpacing:.6,marginBottom:3}}>Packing Slip Type</div><Badge color="gray">📋 {lp.packing_slip_type}</Badge></div>}
             {(lp.quote_number||lp.po_number)&&<div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:12}}>
               {lp.quote_number&&<div><div style={{fontSize:11,color:C.textLight,textTransform:"uppercase",letterSpacing:.6,marginBottom:3}}>Quote Number</div><div style={{fontFamily:"monospace",fontSize:14,fontWeight:700,color:C.navy}}>{lp.quote_number}</div></div>}
@@ -4372,18 +4445,6 @@ function LpDetailModal({ fabricators, lp, lps=[], supply, parts, customers, pack
         <SectionTitle>Shipment Contents ({items.length} items · {items.reduce((a,b)=>a+b.qty,0)} total qty)</SectionTitle>
         {hasChecklist&&<div style={{background:"#EBF2FA",border:"1px solid #9DC3E6",borderRadius:7,padding:"8px 12px",marginBottom:8,fontSize:12}}>
           <div style={{fontWeight:700,color:C.navy}}>Checklist · {checkedCount} of {items.length} checked{directOpen.length>0?` · ${directOpen.length} direct-ship / fabricator-stock item${directOpen.length>1?"s":""} outstanding`:""}</div>
-          <div style={{marginTop:6,display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
-            <span style={{color:C.textMid}}>Fabricator who sees this LP:</span>
-            <select value={fabricatorId} disabled={lp.status==="Cancelled"} onChange={async e=>{
-                const v=e.target.value; setFabricatorId(v);
-                // Fabricator-stock lines with no source yet ship from the newly assigned fabricator.
-                if(v&&itemsRef.current.some(it=>it.source==="fabricator"&&!it.from_fab)) queueItemsSave(itemsRef.current.map(it=>it.source==="fabricator"&&!it.from_fab?{...it,from_fab:v}:it));
-                try{ await actions.updateLP(lp.id,{fabricator_id:v||null},{fabricator:v||null}); }catch(x){ setFabricatorId(fabricatorId); setPickMsg({ok:false,text:"Could not assign: "+(x.message||x)}); }
-              }} style={{...inputStyle,padding:"3px 8px",fontSize:12}}>
-              <option value="">— not assigned (staff only) —</option>
-              {(fabricators||[]).filter(f=>f.active||f.id===fabricatorId).map(f=><option key={f.id} value={f.id}>{f.name}</option>)}
-            </select>
-          </div>
         </div>}
         {!lpIsPrep(lp.status)&&lp.status!=="Cancelled"&&shortLines.length>0&&type==="Outbound"&&(
           <div style={{background:"#FFF0F2",border:`1px solid ${C.redBorder}`,borderRadius:6,padding:"8px 12px",marginBottom:8,fontSize:12,color:C.red,fontWeight:700}}>
@@ -5086,6 +5147,35 @@ function MaintenanceLines({ order, lines, parts, maintKits, kitLines, actions })
   </div>;
 }
 
+// ── Sold To / Ship To / Deliver parts to ──
+// Sold To = who signed the PO. Ship To = where the vessel ends up. Deliver parts to = the painting fabricator,
+// who installs the Main and Loose Parts and sends the Spares on with the vessel.
+const SHIP_TO_KEYS=["ship_to_name","ship_to_attn","ship_to_address","ship_to_city","ship_to_state","ship_to_zip","ship_to_phone"];
+const custAddr=c=>c?{name:c.name,attn:c.contact,address:[c.address_line1,c.address_line2].filter(Boolean).join(", "),city:c.city,state:c.state,zip:c.zip,phone:c.phone}:null;
+const fabAddr=f=>f?{name:f.name,attn:f.contact,address:f.address,city:f.city,state:f.state,zip:f.zip,phone:f.phone}:null;
+const orderShipTo=(o,customers)=>!o?null:(o.ship_to_name||o.ship_to_address)
+  ?{name:o.ship_to_name,attn:o.ship_to_attn,address:o.ship_to_address,city:o.ship_to_city,state:o.ship_to_state,zip:o.ship_to_zip,phone:o.ship_to_phone}
+  :custAddr((customers||[]).find(c=>c.id===o.ship_to_customer_id));
+// The copy taken when the plate left TGO wins; before that, read them live. Same rules as lp_freeze_addresses() in the database.
+function lpAddresses(lp,order,customers,fabricators){
+  if(lp.addresses) return {soldTo:lp.addresses.sold_to,shipTo:lp.addresses.ship_to,deliverTo:lp.addresses.deliver_to,frozen:true};
+  const cust=(customers||[]).find(c=>c.id===(order?.customer_id||lp.customer_id));
+  const soldTo=custAddr(cust);
+  const shipTo=orderShipTo(order,customers)||(lp.destination&&lp.destination!==cust?.name?{name:lp.destination}:soldTo);
+  return {soldTo,shipTo,deliverTo:fabAddr((fabricators||[]).find(f=>f.id===lp.fabricator_id)),frozen:false};
+}
+// Lines of an address block, for the screen and the printout
+// QuickBooks slips often carry a billing email inside the address; it stays on file but isn't part of a shipping address.
+const noEmail=t=>String(t||"").split(",").filter(x=>!x.includes("@")).join(",").trim();
+const addrLines=a=>!a?[]:[a.attn&&`Attn: ${a.attn}`,noEmail(a.address),[a.city,[a.state,a.zip].filter(Boolean).join(" ")].filter(Boolean).join(", "),a.phone].filter(x=>x&&String(x).trim());
+// Short name for a plate in lists and on the fabricator's screen: Ship To, plus the project when it says something more
+function lpDestination(order,customers){
+  const ship=(order.ship_to_name||(customers||[]).find(c=>c.id===(order.ship_to_customer_id||order.customer_id))?.name||"").trim();
+  const proj=(order.project_name||"").trim();
+  if(!ship||!proj) return ship||proj||order.id;
+  const a=ship.toLowerCase(), b=proj.toLowerCase();
+  return a.includes(b)?ship:b.includes(a)?proj:`${ship} - ${proj}`;
+}
 // Where an order's PDF is stored. A packing list finds its PDF by its source file name.
 const orderPdfPath=(orderId,name)=>`${orderId}/${(name||"").replace(/[^\w.\- ]+/g,"_")}`;
 // Loose and Main lists only come with vessel jobs. Spare Parts can be a vessel job or a customer's own order.
@@ -5097,7 +5187,7 @@ async function readSlipPdf(file){
   const items=[];
   for(let p=1;p<=doc.numPages;p++){
     const tc=await (await doc.getPage(p)).getTextContent();
-    tc.items.forEach(i=>{ if(i.transform&&typeof i.str==="string") items.push({str:i.str,x:i.transform[4],y:i.transform[5],page:p}); });
+    tc.items.forEach(i=>{ if(i.transform&&typeof i.str==="string") items.push({str:i.str,x:i.transform[4],y:i.transform[5],w:i.width,page:p}); });
   }
   return parseSlip(items);
 }
@@ -5125,8 +5215,9 @@ function OrderPackingPanel({ order, packingLines, parts, packingSlipTypes, actio
         out.push({file:f.name,pdf:f,title:r.title,quote:r.quote,slipDate:r.slipDate,po:r.po,listType:guessListType(r.title,listNames),
           lines:r.lines.map((l,k)=>{
             const m=matchPart(parts,l.no,l.desc);
-            const flags=[...m.flags]; if(l.qty==null) flags.push("No quantity found. Type it in, or skip the line.");
-            return {id:k,no:l.no,desc:l.desc,qty:l.qty==null?"":String(l.qty),partId:m.pick?.id||"",candidates:m.candidates.map(c=>c.part.id),flags,include:true};
+            const q=slipQty(l,m.pick);
+            const flags=[...m.flags,...q.flags]; if(l.qty==null) flags.push("No quantity found. Type it in, or skip the line.");
+            return {id:k,no:l.no,desc:l.desc,qty:q.qty,partId:m.pick?.id||"",candidates:m.candidates.map(c=>c.part.id),flags,include:true};
           })});
       }catch(err){ out.push({file:f.name,error:"Could not read this file: "+(err.message||err),lines:[]}); }
     }
@@ -5366,14 +5457,14 @@ function OrderLpPanel({ order, lps, actions, disabled, packingCount=0, onOpenLp 
 }
 
 function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customers, orderLines, maintLines, vesselModels, controlLines, maintKits, kitLines, parts, actions, onClose, onOpenLp }) {
-  const [f,setF]=useState({order_type:order.order_type||"manufacturing",customer_id:order.customer_id||"",quote_number:order.quote_number||"",po_number:order.po_number||"",project_name:order.project_name||"",notes:order.notes||"",status:order.status||"Open",ship_date:order.ship_date||""});
+  const [f,setF]=useState({order_type:order.order_type||"manufacturing",customer_id:order.customer_id||"",quote_number:order.quote_number||"",po_number:order.po_number||"",project_name:order.project_name||"",notes:order.notes||"",status:order.status||"Open",ship_date:order.ship_date||"",ship_to_customer_id:order.ship_to_customer_id||"",...Object.fromEntries(SHIP_TO_KEYS.map(k=>[k,order[k]||""]))});
   const [busy,run]=useRun();
   // Loading slips can change these on the order while this window is open; show the new value, don't save the old one back.
   useEffect(()=>{ setF(p=>({...p,quote_number:order.quote_number||""})); },[order.quote_number]);
   useEffect(()=>{ setF(p=>({...p,po_number:order.po_number||""})); },[order.po_number]);
   const set=(k)=>(e)=>setF(p=>({...p,[k]:e.target.value}));
   const isMaint=(order.order_type||"manufacturing")==="maintenance";
-  const dirty=["order_type","customer_id","quote_number","po_number","project_name","notes","status","ship_date"].some(k=>(f[k]||"")!==(order[k]||(k==="status"?"Open":k==="order_type"?"manufacturing":"")));
+  const dirty=["order_type","customer_id","quote_number","po_number","project_name","notes","status","ship_date","ship_to_customer_id",...SHIP_TO_KEYS].some(k=>(f[k]||"")!==(order[k]||(k==="status"?"Open":k==="order_type"?"manufacturing":"")));
   // Lines of the current type are hidden (not deleted) after a type change, so say so before saving.
   const typeChanged=f.order_type!==(order.order_type||"manufacturing");
   const oldTypeLines=isMaint?maintLines.filter(l=>l.order_id===order.id).length:orderLines.filter(l=>l.order_id===order.id).length;
@@ -5404,11 +5495,13 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
     ...maintLines.filter(l=>l.order_id===order.id&&l.line_type==="part"&&l.status!=="Cancelled").map(l=>l.part_id),
     ...(lps||[]).filter(l=>l.order_id===order.id&&lpIsPrep(l.status)).flatMap(l=>(l.items||[]).map(i=>i.partId)),
   ].filter(Boolean))].sort();
+  const soldLines=addrLines(custAddr(customers.find(c=>c.id===f.customer_id)));
+  const fillShipTo=c=>setF(p=>({...p,ship_to_customer_id:c.id,ship_to_name:c.name||"",ship_to_attn:c.contact||"",ship_to_address:[c.address_line1,c.address_line2].filter(Boolean).join(", "),ship_to_city:c.city||"",ship_to_state:c.state||"",ship_to_zip:c.zip||"",ship_to_phone:c.phone||""}));
   function saveDetails(){
     if(!shipDateOk(f.ship_date)){ window.alert("Check the year on the ship date."); return; }
     if(typeChanged&&!isMaint&&oldTypeLines>0&&!window.confirm(`This order has ${oldTypeLines} vessel line(s). After changing it to ${typeLabel(f.order_type)} they are hidden on this order. Change the type anyway?`)) return;
     const drop=toMfg&&removeOld?openMaint:[];
-    run(async()=>{ await actions.updateOrder(order.id,{order_type:f.order_type,customer_id:f.customer_id||null,quote_number:f.quote_number||null,po_number:f.po_number||null,project_name:f.project_name||null,notes:f.notes||null,status:f.status,ship_date:f.ship_date||null});
+    run(async()=>{ await actions.updateOrder(order.id,{order_type:f.order_type,customer_id:f.customer_id||null,quote_number:f.quote_number||null,po_number:f.po_number||null,project_name:f.project_name||null,notes:f.notes||null,status:f.status,ship_date:f.ship_date||null,ship_to_customer_id:f.ship_to_customer_id||null,...Object.fromEntries(SHIP_TO_KEYS.map(k=>[k,f[k].trim()||null]))});
       if(drop.length) await actions.removeOpenMaintLines(order.id,drop); });
   }
   function deleteThisOrder(){
@@ -5429,10 +5522,6 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
         {pdfList.map(d=><span key={d.path} style={{display:"inline-flex",gap:4,alignItems:"center"}}><button title={d.name} onClick={()=>run(async()=>{const u=await actions.getSalesOrderPdfUrl(d.path);window.open(u,"_blank","noopener");})} style={{border:`1px solid ${C.navy}`,background:C.white,color:C.navy,borderRadius:5,padding:"3px 10px",fontSize:12,fontWeight:700,cursor:"pointer"}}>📄 {pdfLabel(d)}</button>
           {pdfLabel(d).startsWith("Old PDF")&&<button title="Delete this old PDF" disabled={busy} onClick={()=>{ if(window.confirm(`Delete ${d.name}? No packing list on this order uses it. This can't be undone.`)) run(async()=>{ await actions.deleteOrderPdfs(order.id,[d.path]); setPdfTick(t=>t+1); }); }} style={{border:`1px solid ${C.redBorder}`,background:C.white,color:C.red,borderRadius:4,padding:"3px 8px",fontSize:12,cursor:"pointer"}}>✕</button>}</span>)}
       </div>
-      {(order.ship_to_name||order.ship_to_address)&&<div style={{fontSize:12,color:C.textMid,background:C.offWhite,borderRadius:8,padding:"8px 12px"}}>
-        <b style={{color:C.navy}}>Ship to:</b> {[order.ship_to_name,order.ship_to_attn&&`Attn: ${order.ship_to_attn}`,order.ship_to_address,[order.ship_to_city,[order.ship_to_state,order.ship_to_zip].filter(Boolean).join(" ")].filter(Boolean).join(", "),order.ship_to_phone].filter(Boolean).join(" · ")}
-        {order.ship_date&&<> · <b style={{color:C.navy}}>Ship date:</b> {fmtDate(order.ship_date)}</>}
-      </div>}
       <div style={{display:"grid",gap:10,background:C.offWhite,borderRadius:8,padding:12}}>
         <Sel label="Order type" value={f.order_type} onChange={set("order_type")}>
           <option value="manufacturing">Manufacturing — vessel build (packing slips)</option>
@@ -5444,7 +5533,23 @@ function OrderDetailModal({ packingLines, packingSlipTypes, lps, order, customer
             ? "Replenishment takes a manufacturing order's parts from its packing lists, so leaving these would count them twice."
             : "No packing list is loaded yet, so load one before removing these. If you keep them they are hidden, but still count as demand."}</span>
         </label>}
-        <Sel label="Customer" value={f.customer_id} onChange={set("customer_id")}><option value="">Select customer…</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</Sel>
+        <Sel label="Sold To (who signed the PO)" value={f.customer_id} onChange={set("customer_id")}><option value="">Select customer…</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</Sel>
+        {soldLines.length>0&&<div style={{fontSize:12,color:C.textMid,marginTop:-4}}>{soldLines.join(" · ")}</div>}
+        <div style={{border:`1px solid ${C.border}`,borderRadius:8,padding:12,display:"grid",gap:10,background:C.white}}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+            <span style={{fontWeight:800,fontSize:13,color:C.navy}}>Ship To <span style={{fontWeight:400,fontSize:12,color:C.textMid}}>where the {isMaint?"parts go":"vessel ends up"}</span></span>
+            <select aria-label="Fill Ship To from a customer" value="" onChange={e=>{ const c=customers.find(x=>x.id===e.target.value); if(c) fillShipTo(c); }} style={{...inputStyle,width:"auto",maxWidth:240,padding:"4px 8px",fontSize:12}}>
+              <option value="">Fill from a customer…</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}{c.city?` (${c.city})`:""}</option>)}
+            </select>
+          </div>
+          <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:10}}>
+            <Input label="Ship To name" value={f.ship_to_name} onChange={set("ship_to_name")}/><Input label="Attn" value={f.ship_to_attn} onChange={set("ship_to_attn")}/>
+            <Input label="Ship To address" value={f.ship_to_address} onChange={set("ship_to_address")}/><Input label="Phone" value={f.ship_to_phone} onChange={set("ship_to_phone")}/>
+          </div>
+          <div style={{display:"grid",gridTemplateColumns:"minmax(0,2fr) minmax(0,.7fr) minmax(0,1fr)",gap:10}}>
+            <Input label="City" value={f.ship_to_city} onChange={set("ship_to_city")}/><Input label="State" value={f.ship_to_state} onChange={set("ship_to_state")}/><Input label="ZIP" value={f.ship_to_zip} onChange={set("ship_to_zip")}/>
+          </div>
+        </div>
         <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:10}}>
           <Input label="Quote number" value={f.quote_number} onChange={set("quote_number")}/>
           <Input label="Customer P.O. number" value={f.po_number} onChange={set("po_number")}/>
@@ -5486,12 +5591,19 @@ function projectFromFileName(name,quote){
   if(quote) s=s.replace(new RegExp("^\\s*"+quote.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")+"\\b"),"");
   return s.replace(/\s+/g," ").trim();
 }
+// Slips list tubing by the section ("Kynar Tubing - 10' Section", qty 1) but stock is kept in feet.
+function slipQty(l,part){
+  if(l.qty==null) return {qty:"",flags:[]};
+  const ft=part?.uom==="FT"&&+((l.desc||"").match(/(\d+(?:\.\d+)?)\s*(?:'|ft\b)\s*section/i)?.[1]||0);
+  return ft?{qty:String(l.qty*ft),flags:[`Counted in feet: ${l.qty} × ${ft}' section = ${l.qty*ft} ft.`]}:{qty:String(l.qty),flags:[]};
+}
 function matchSoLines(parsedLines,parts,scheme,prev){
   return parsedLines.map((l,k)=>{
     const m=matchPartScheme(parts,l.no,l.desc,scheme);
     const old=prev?.[k];
-    const flags=[...m.flags]; if(l.qty==null) flags.push("No quantity found. Type it in, or skip the line.");
-    return {id:k,no:l.no,desc:l.desc,qty:old?old.qty:(l.qty==null?"":String(l.qty)),include:old?old.include:true,
+    const q=slipQty(l,m.pick);
+    const flags=[...m.flags,...q.flags]; if(l.qty==null) flags.push("No quantity found. Type it in, or skip the line.");
+    return {id:k,no:l.no,desc:l.desc,qty:old&&old.qty!==old.autoQty?old.qty:q.qty,autoQty:q.qty,include:old?old.include:true,
       partId:old?.manual?old.partId:(m.pick?.id||""),manual:!!old?.manual,
       candidates:m.candidates.map(c=>c.part.id),flags,notes:m.notes,hit:m.hit};
   });
@@ -6702,7 +6814,7 @@ function AuditLogTab() {
     lp_create:"LP Created",lp_status:"LP Status",barcode_add:"Barcode Added",barcode_remove:"Barcode Removed",
     order_create:"Order Created",order_edit:"Order Edited",order_delete:"Order Deleted",
     order_line_add:"Vessel Added",order_line_edit:"Vessel Line Edited",order_line_delete:"Vessel Line Removed",
-    part_substitute:"Part Substituted",order_pdf_save:"Order PDF Saved",order_pdf_delete:"Order PDF Deleted",maint_line_add:"Maint. Line Added",maint_line_edit:"Maint. Line Edited",maint_line_delete:"Maint. Line Removed",
+    part_substitute:"Part Substituted",fabricator_edit:"Fabricator Edited",order_pdf_save:"Order PDF Saved",order_pdf_delete:"Order PDF Deleted",maint_line_add:"Maint. Line Added",maint_line_edit:"Maint. Line Edited",maint_line_delete:"Maint. Line Removed",
     vessel_model_add:"Vessel Model Added",vessel_model_edit:"Vessel Model Edited",vessel_model_delete:"Vessel Model Deleted",
     control_line_save:"Control List Line",control_line_delete:"Control List Line Removed",
     kit_add:"Kit Added",kit_edit:"Kit Edited",kit_delete:"Kit Deleted",kit_line_save:"Kit Line",kit_line_delete:"Kit Line Removed",

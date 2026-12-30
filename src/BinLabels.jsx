@@ -643,31 +643,29 @@ export function lpBoxes(lp, items, packingSlipTypes = []) {
   return out.length ? out : [{ list: lp.packing_slip_type || "", box: "", lines: 0, pcs: 0 }];
 }
 
-function lpLabelHtml(lp, customer, b, i, n) {
+// Identifies the box. The street address is on the shipping label, which PackMail prints.
+function lpLabelHtml(lp, addrs, projectName, b, i, n) {
   const kv = (k, v) => (v ? `<div class="kv"><span>${k}</span><b>${esc(v)}</b></div>` : "");
-  const shipTo = lp.destination && lp.destination !== customer?.name ? lp.destination : "";
-  const addr = customer ? [customer.address_line1, customer.address_line2,
-    [customer.city, customer.state].filter(Boolean).join(", ") + (customer.zip ? " " + customer.zip : "")]
-    .filter((x) => x && x.trim()).map(esc).join("<br>") : "";
+  const to = (addrs.deliverTo || addrs.shipTo)?.name;
   const boxName = b.box ? b.box.replace(new RegExp("^" + b.list.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*", "i"), "") || b.box : "";
   return `<div class="lbl lpl">
     <div class="hd"><span class="co">ChlorTainer</span><span class="sub">License Plate</span><span class="of">${i} of ${n}</span></div>
     <div class="lpid">${esc(lp.id)}</div>
     <svg class="c128 nb" data-code="${esc(lp.id)}"></svg>
+    ${to ? `<div class="to"><span>${addrs.deliverTo ? "Deliver parts to" : "Ship to"}</span>${esc(to)}</div>` : ""}
     <div class="grp">${esc(b.list || "Shipment")}${boxName ? ` · <span class="bx">📦 ${esc(boxName)}</span>` : ""}${b.lines ? `<span class="cnt">${b.lines} line${b.lines !== 1 ? "s" : ""} · ${b.pcs} pc${b.pcs !== 1 ? "s" : ""}</span>` : ""}</div>
-    <div class="kvs">${kv("Customer", customer?.name)}${kv("Ship to", shipTo)}${kv("Order", lp.order_id)}${kv("Quote", lp.quote_number)}${kv("Customer PO", lp.po_number)}</div>
-    ${addr ? `<div class="addr">${addr}</div>` : ""}
+    <div class="kvs">${kv("Project", projectName || addrs.shipTo?.name)}${kv(addrs.deliverTo ? "Final site" : "Sold to", (addrs.deliverTo ? addrs.shipTo : addrs.soldTo)?.name)}${kv("Order", lp.order_id)}${kv("Quote", lp.quote_number)}${kv("Customer PO", lp.po_number)}</div>
   </div>`;
 }
 
-export async function printLpLabels({ lp, items, customer, packingSlipTypes, sizeKey, copies = 1, skip = 0 }, autoPrint = true) {
+export async function printLpLabels({ lp, items, addrs = {}, projectName, packingSlipTypes, sizeKey, copies = 1, skip = 0 }, autoPrint = true) {
   const size = LP_LABEL_SIZES[sizeKey] || LP_LABEL_SIZES.avery5164;
   const w = window.open("", "_blank");            // open inside the click so pop-up blockers allow it
   if (!w) { alert("Allow pop-ups to print labels."); return; }
   w.document.write("<p style='font:14px Arial;padding:24px'>Preparing labels…</p>");
   const boxes = lpBoxes(lp, items, packingSlipTypes);
   const c = Math.max(1, Math.min(20, +copies || 1));
-  const labels = boxes.flatMap((b, i) => Array(c).fill(lpLabelHtml(lp, customer, b, i + 1, boxes.length)));
+  const labels = boxes.flatMap((b, i) => Array(c).fill(lpLabelHtml(lp, addrs, projectName, b, i + 1, boxes.length)));
   const tall = size.h >= 5; // 4" × 6" gets bigger type
   const css = `
 .lpl{padding:.14in .18in;gap:${tall ? ".08in" : ".04in"}}
@@ -681,7 +679,7 @@ export async function printLpLabels({ lp, items, customer, packingSlipTypes, siz
 .lpl .kvs{display:grid;grid-template-columns:1fr 1fr;gap:.02in .12in}
 .lpl .kv span{display:block;font-size:${tall ? 7.5 : 6}pt;text-transform:uppercase;letter-spacing:.5px}
 .lpl .kv b{font-size:${tall ? 11 : 8.5}pt;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.lpl .addr{font-size:${tall ? 10 : 7.5}pt;line-height:1.2;overflow:hidden}`;
+.lpl .to{font-weight:900;font-size:${tall ? 20 : 14}pt;line-height:1.1;overflow:hidden}.lpl .to span{display:block;font-size:${tall ? 7.5 : 6}pt;font-weight:400;text-transform:uppercase;letter-spacing:.5px}`;
   const html = await drawCodes(pageDoc(labels, size, skip, `${lp.id} — Box Labels (${labels.length})`, css, autoPrint));
   w.document.open();
   w.document.write(html);
